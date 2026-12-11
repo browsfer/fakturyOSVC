@@ -2822,12 +2822,16 @@ def build_shv_xml(year: int, month: int, report: dict[str, Any], company: dict[s
     if not office.isdigit() or not branch.isdigit():
         raise ValueError("Uzupełnij numery urzędu i placówki w danych firmy.")
     street, c_pop, c_orient = parse_company_address(company.get("address", ""))
+    municipality = (company.get("city") or "").strip()
+    # EPO's Obec field uses Praha without the postal district or neighborhood.
+    if re.fullmatch(r"Praha(?:\s+(?:[1-9]|1\d|2[0-2])(?:\s*[-–—,]\s*\S.*)?)?", municipality, re.IGNORECASE):
+        municipality = "Praha"
     root = ET.Element("Pisemnost", {"nazevSW": "Faktury OSVC", "verzeSW": "4.0"})
     doc = ET.SubElement(root, "DPHSHV", {"verzePis": "02.01.04"})
     ET.SubElement(doc, "VetaD", {"dokument": "SHV", "k_uladis": "DPH", "shvies_forma": "R",
                                       "d_poddp": date.today().strftime("%d.%m.%Y"), "rok": str(year), "mesic": str(month)})
     subject = {"c_ufo": office, "c_pracufo": branch, "dic": dic, "typ_ds": "F",
-               "prijmeni": last_name, "jmeno": first_name, "naz_obce": company.get("city", ""),
+               "prijmeni": last_name, "jmeno": first_name, "naz_obce": municipality,
                "ulice": street, "psc": re.sub(r"\s+", "", company.get("postal_code", "")),
                "stat": "ČESKÁ REPUBLIKA", "sest_prijmeni": last_name, "sest_jmeno": first_name}
     if c_pop:
