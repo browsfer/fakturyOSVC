@@ -1560,10 +1560,43 @@ EMBEDDED_TEMPLATES["taxes_dashboard.html"] = r"""{% extends "base.html" %}
   {% if snapshot.prop_rows_included %}<div class="table-wrap"><table><thead><tr><th>Data</th><th>Firma</th><th>Przychód CZK</th><th>Grupa</th><th>Faktura</th></tr></thead><tbody>{% for row in snapshot.prop_rows_included %}<tr><td>{{ row.received_date|date_pl }}</td><td>{{ row.firm_name }}</td><td>{{ row.income_czk|money('CZK') }}</td><td>{{ PROP_TAX_CLASSIFICATIONS[row.tax_classification] }}</td><td>{{ row.invoice_number or '—' }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="muted">Brak payoutów ujętych w §7 w tym roku.</p>{% endif %}
 </section>
 
-<section class="panel">
-  <div class="panel-header"><h2>Zapisane wpłaty do urzędów</h2></div>
-  <form method="post" action="{{ url_for('tax_payment_add') }}" class="form-grid four tax-payment-form"><input type="hidden" name="year" value="{{ snapshot.year }}"><label class="field"><span>Data wpłaty</span><input type="date" name="payment_date" value="{{ today }}" required></label><label class="field"><span>Rodzaj</span><select name="payment_type">{% for code,label in TAX_PAYMENT_TYPES.items() %}<option value="{{ code }}">{{ label }}</option>{% endfor %}</select></label><label class="field"><span>Kwota CZK</span><input type="number" step="0.01" min="0.01" name="amount" required></label><label class="field"><span>Notatka</span><input name="note"></label><div class="span-4 form-actions compact-actions"><button class="btn btn-primary" type="submit">Dodaj wpłatę</button></div></form>
-  {% if payments %}<div class="table-wrap"><table><thead><tr><th>Data</th><th>Rodzaj</th><th>Kwota</th><th>Notatka</th><th></th></tr></thead><tbody>{% for payment in payments %}<tr><td>{{ payment.payment_date|date_pl }}</td><td>{{ TAX_PAYMENT_TYPES[payment.payment_type] }}</td><td>{{ payment.amount|money('CZK') }}</td><td>{{ payment.note or '—' }}</td><td><form method="post" action="{{ url_for('tax_payment_delete', payment_id=payment.id) }}" onsubmit="return confirm('Usunąć tę wpłatę?')"><input type="hidden" name="year" value="{{ snapshot.year }}"><button class="btn btn-light btn-small">Usuń</button></form></td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="muted">Brak zapisanych wpłat.</p>{% endif %}
+<section class="panel" id="tax-payment-list">
+  <div class="panel-header"><h2>Wpłaty za {{ snapshot.year }} r.</h2><a class="btn btn-light btn-small" href="{{ url_for('finance_dashboard') }}">Finanse ↗</a></div>
+  <p class="muted">Podaj datę rzeczywistego przelewu i rok, którego dotyczy. Dopłata za 2026 zapłacona w 2027 zmniejszy zobowiązania za 2026.</p>
+  <form method="post" action="{{ url_for('tax_payment_add') }}" class="form-grid four tax-payment-form" id="tax-payment-form">
+    <input type="hidden" name="year" value="{{ snapshot.year }}">
+    <input type="hidden" name="_ts_csrf" value="{{ ts_csrf_token() }}">
+    <input type="hidden" name="submission_key" value="{{ submission_key }}">
+    <label class="field"><span>Data wpłaty</span><input type="date" name="payment_date" value="{{ today }}" max="{{ today }}" required></label>
+    <label class="field"><span>Rok rozliczenia</span><input type="number" name="tax_year" min="2020" max="2100" step="1" required value="{{ snapshot.year }}"></label>
+    <label class="field"><span>Rodzaj</span><select name="payment_type">{% for code,label in TAX_PAYMENT_TYPES.items() %}<option value="{{ code }}">{{ label }}</option>{% endfor %}</select></label>
+    <label class="field"><span>Kwota CZK</span><input type="number" step="0.01" min="0.01" name="amount" required></label>
+    <label class="field span-4"><span>Notatka</span><input name="note" placeholder="np. dopłata za 2026"></label>
+    <div class="span-4 callout info">
+      {% if finance_account %}<label class="tax-deduct"><input type="checkbox" name="deduct_balance" value="1" checked> Pomniejsz saldo w Finansach o tę wpłatę</label>
+      <div>Ostatnio zapisane saldo bieżące: <strong>{{ finance_account.amount|money('CZK') }}</strong>. Odznacz, jeśli przelew został już uwzględniony w Twoim saldzie. Dotychczasowe wpłaty pozostają bez zmian.</div>
+      {% else %}<div>Brak zapisanego salda. Wpłata zmniejszy rezerwę za wybrany rok. <a href="{{ url_for('finance_dashboard') }}">Ustaw saldo w Finansach</a>, aby przyszłe wpisy mogły je pomniejszać.</div>{% endif %}
+    </div>
+    <div class="span-4 form-actions compact-actions"><button class="btn btn-primary" type="submit">Dodaj wpłatę</button></div>
+  </form>
+  {% if payments %}<div class="table-wrap"><table><thead><tr><th>Data przelewu</th><th>Rok rozliczenia</th><th>Rodzaj</th><th>Kwota</th><th>Notatka</th><th></th></tr></thead><tbody>
+  {% for payment in payments %}<tr>
+    <td>{{ payment.payment_date|date_pl }}</td>
+    <td><form method="post" action="{{ url_for('tax_payment_move_year',payment_id=payment.id) }}" class="tax-year-edit">
+      <input type="hidden" name="_ts_csrf" value="{{ ts_csrf_token() }}"><input type="hidden" name="year" value="{{ snapshot.year }}">
+      <input aria-label="Rok rozliczenia wpłaty" name="tax_year" type="number" min="2020" max="2100" required value="{{ payment.tax_year or snapshot.year }}">
+      <button class="btn btn-light btn-small" type="submit">Zmień</button></form></td>
+    <td>{{ TAX_PAYMENT_TYPES[payment.payment_type] }}</td><td>{{ payment.amount|money('CZK') }}</td><td>{{ payment.note or '—' }}{% if payment.balance_revision %}<small class="muted"> · odjęto od salda przy zapisie</small>{% endif %}</td>
+    <td><form method="post" action="{{ url_for('tax_payment_delete', payment_id=payment.id) }}" onsubmit="return confirm('Usunąć omyłkowy zapis? Jeśli jego odliczenie nadal jest częścią salda, kwota wróci do salda.')">
+      <input type="hidden" name="_ts_csrf" value="{{ ts_csrf_token() }}"><input type="hidden" name="year" value="{{ snapshot.year }}"><button class="btn btn-light btn-small">Usuń</button></form></td>
+  </tr>{% endfor %}</tbody></table></div>{% else %}<p class="muted">Brak zapisanych wpłat za ten rok.</p>{% endif %}
+  {% if finance_account %}
+  <script>
+    (()=>{const f=document.getElementById('tax-payment-form');const cb=f.elements.deduct_balance;
+      f.elements.payment_date.addEventListener('change',()=>{if(f.elements.payment_date.value<'{{ finance_account.updated[:10] }}')cb.checked=false;});
+    })();
+  </script>
+  {% endif %}
 </section>
 {% endblock %}
 """
@@ -2387,19 +2420,29 @@ def init_tax_module() -> None:
     tables = {row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     tax_columns = {row["name"] for row in db.execute("PRAGMA table_info(tax_settings)").fetchall()} if "tax_settings" in tables else set()
     required_tax_columns = {"employment_tax_withheld", "cssz_main_from_date", "cssz_secondary_min_monthly_base", "vzp_main_from_date"}
+    payment_cols = {row["name"] for row in db.execute("PRAGMA table_info(tax_payments)")}
+    payment_additions = {"tax_year": "INTEGER", "balance_revision": "TEXT", "submission_key": "TEXT"}
+    payment_migration = not set(payment_additions).issubset(payment_cols)
     changes_needed = (
         "paid_date" not in invoice_columns
         or "tax_settings" not in tables
         or "tax_payments" not in tables
         or not required_tax_columns.issubset(tax_columns)
+        or payment_migration
     )
     if changes_needed and DB_PATH.exists() and DB_PATH.stat().st_size:
-        backup_path = BACKUP_DIR / f"przed_aktualizacja_V5_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sqlite3"
+        backup_path = BACKUP_DIR / f"przed_aktualizacja_lat_wplat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sqlite3"
         backup_conn = sqlite3.connect(backup_path)
         try:
             db.backup(backup_conn)
         finally:
             backup_conn.close()
+        if payment_migration and REMOTE_DB_ENABLED:
+            with closing(sqlite3.connect(backup_path)) as saved:
+                if saved.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise RuntimeError("Nieprawidłowa kopia przed migracją lat wpłat.")
+            if not upload_file_to_supabase(backup_path, "backups/" + backup_path.name):
+                raise RuntimeError("Nie zapisano kopii przed migracją lat wpłat.")
     if "paid_date" not in invoice_columns:
         db.execute("ALTER TABLE invoices ADD COLUMN paid_date TEXT NOT NULL DEFAULT ''")
     db.executescript("""
@@ -2425,6 +2468,7 @@ def init_tax_module() -> None:
         CREATE TABLE IF NOT EXISTS tax_payments (
             id INTEGER PRIMARY KEY AUTOINCREMENT, payment_date TEXT NOT NULL,
             payment_type TEXT NOT NULL, amount TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+            tax_year INTEGER, balance_revision TEXT, submission_key TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
     """)
@@ -2438,6 +2482,12 @@ def init_tax_module() -> None:
     for name, definition in additions.items():
         if name not in tax_columns:
             db.execute(f"ALTER TABLE tax_settings ADD COLUMN {name} {definition}")
+    payment_cols = {row["name"] for row in db.execute("PRAGMA table_info(tax_payments)")}
+    for name, definition in payment_additions.items():
+        if name not in payment_cols:
+            db.execute(f"ALTER TABLE tax_payments ADD COLUMN {name} {definition}")
+    db.execute("UPDATE tax_payments SET tax_year=CAST(substr(payment_date,1,4) AS INTEGER) WHERE tax_year IS NULL")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tax_payment_submission ON tax_payments(submission_key)")
     db.commit()
 
 
@@ -4573,7 +4623,7 @@ def compute_tax_snapshot(year: int, persist_settings: bool = True) -> dict[str, 
     vzp = q2(vzp_assessment * vzp_rate / Decimal("100"))
 
     db = get_db()
-    payment_rows = [dict(row) for row in db.execute("SELECT * FROM tax_payments WHERE substr(payment_date,1,4)=? ORDER BY payment_date DESC,id DESC", (str(year),)).fetchall()]
+    payment_rows = [dict(row) for row in db.execute("SELECT * FROM tax_payments WHERE COALESCE(tax_year,CAST(substr(payment_date,1,4) AS INTEGER))=? ORDER BY payment_date DESC,id DESC", (year,)).fetchall()]
     paid = {key: Decimal("0") for key in TAX_PAYMENT_TYPES}
     for payment in payment_rows:
         try:
@@ -4795,9 +4845,9 @@ def accountant_export_rows(year: int, snapshot: dict[str, Any]) -> dict[str, Any
         ])
 
     tax_payments = [dict(row) for row in db.execute(
-        "SELECT * FROM tax_payments WHERE substr(payment_date,1,4)=? ORDER BY payment_date,id", (str(year),)
+        "SELECT * FROM tax_payments WHERE COALESCE(tax_year,CAST(substr(payment_date,1,4) AS INTEGER))=? ORDER BY payment_date,id", (year,)
     ).fetchall()]
-    tax_payment_csv = [[row.get("payment_date"), row.get("payment_type"), row.get("amount"), row.get("note")]
+    tax_payment_csv = [[row.get("payment_date"), row.get("tax_year") or year, row.get("payment_type"), row.get("amount"), row.get("note")]
                        for row in tax_payments]
     dph_filings = [dict(row) for row in db.execute(
         "SELECT * FROM dph_filings WHERE period_year=? ORDER BY period_month,filing_kind,id", (year,)
@@ -4975,7 +5025,7 @@ def accountant_export():
              "Wartość CZK wg aplikacji", "Część firmowa %", "Metoda płatności", "DPH", "VAT ID dostawcy",
              "Kraj", "Uwagi"], data["expense_csv"]),
         f"zaliczki_i_wplaty_{year}.csv": accountant_csv_bytes(
-            ["Data wpłaty", "Rodzaj", "Kwota CZK", "Uwagi"], data["tax_payment_csv"]),
+            ["Data wpłaty", "Rok rozliczenia", "Rodzaj", "Kwota CZK", "Uwagi"], data["tax_payment_csv"]),
         f"ustawienia_kalkulatora_{year}.csv": accountant_csv_bytes(
             ["Parametr ustawienia", "Zapisana wartość"], data["tax_settings_csv"]),
         f"zgloszenia_DPH_{year}.csv": accountant_csv_bytes(
@@ -5032,14 +5082,15 @@ def settings_page() -> str:
 @app.route("/taxes")
 def taxes_dashboard() -> str:
     try:
-        year = int(request.args.get("year", date.today().year))
+        year = int(request.args.get("year", fx_today().year))
         if year < 2020 or year > 2100:
             raise ValueError
     except ValueError:
-        year = date.today().year
+        year = fx_today().year
     snapshot = compute_tax_snapshot(year)
     return render_template("taxes_dashboard.html", snapshot=snapshot, payments=snapshot["payments"],
-                           today=date.today().isoformat(), forecast=compute_contribution_forecast(year))
+                           today=fx_today().isoformat(), forecast=compute_contribution_forecast(year),
+                           finance_account=fin_account(), submission_key=secrets.token_urlsafe(32))
 
 
 @app.post("/taxes/settings")
@@ -5085,27 +5136,89 @@ def tax_settings_save():
 
 @app.post("/taxes/payments/add")
 def tax_payment_add():
+    ts_verify_csrf()
+    db = get_db()
     try:
-        year = int(request.form.get("year", date.today().year))
+        year = int(request.form.get("year", fx_today().year))
         payment_date = _valid_date_or_blank(request.form.get("payment_date", ""), "data wpłaty")
+        tax_year = int(request.form.get("tax_year", year))
         payment_type = request.form.get("payment_type", "")
-        amount = parse_decimal(request.form.get("amount", ""), "kwota wpłaty")
-        if not payment_date or payment_type not in TAX_PAYMENT_TYPES or amount <= 0:
-            raise ValueError("Uzupełnij poprawnie dane wpłaty.")
-    except (ValueError, TypeError) as exc:
-        flash(str(exc), "error"); return redirect(url_for("taxes_dashboard", year=request.form.get("year", date.today().year)))
-    get_db().execute("INSERT INTO tax_payments (payment_date,payment_type,amount,note) VALUES (?,?,?,?)",
-                     (payment_date, payment_type, str(amount), request.form.get("note", "").strip()))
-    get_db().commit(); flash("Wpłata została zapisana.", "success")
-    return redirect(url_for("taxes_dashboard", year=year))
+        amount = fin_account_amount(request.form.get("amount", ""))
+        key = request.form.get("submission_key", "")
+        if not (2020 <= year <= 2100 and 2020 <= tax_year <= 2100 and
+                payment_date and date.fromisoformat(payment_date) <= fx_today() and
+                payment_type in TAX_PAYMENT_TYPES and amount > 0 and re.fullmatch(r'[A-Za-z0-9_-]{32,64}', key)):
+            raise ValueError("Uzupełnij poprawnie rok rozliczenia, datę rzeczywistej wpłaty i kwotę.")
+        db.execute("BEGIN IMMEDIATE")
+        # Browser retries and double clicks must not create a second debit.
+        existing = db.execute("SELECT tax_year FROM tax_payments WHERE submission_key=?", (key,)).fetchone()
+        if existing:
+            db.rollback()
+            flash("Ta wpłata została już zapisana.", "info")
+            return redirect(url_for("taxes_dashboard", year=existing['tax_year']), 303)
+        revision = None
+        if request.form.get("deduct_balance") == "1":
+            account = fin_account()
+            if not account or Decimal(account['amount']) < amount:
+                raise ValueError("Zapisane saldo jest za małe lub go nie ma. Sprawdź saldo w Finansach. Jeśli przelew jest już ujęty w saldzie, odznacz pomniejszenie.")
+            revision = account.get('revision') or secrets.token_urlsafe(24)
+            updated = dict(account, revision=revision, amount=str(q2(Decimal(account['amount'])-amount)),
+                           adjusted=fin_now(), initial=False)
+            fin_set('account_balance', updated)
+        db.execute("""INSERT INTO tax_payments (payment_date,tax_year,payment_type,amount,note,balance_revision,submission_key)
+                      VALUES (?,?,?,?,?,?,?)""",
+                   (payment_date, tax_year, payment_type, str(amount), request.form.get("note", "").strip(), revision, key))
+        db.commit()
+        flash("Wpłata zapisana. Saldo w Finansach zostało pomniejszone." if revision else
+              "Wpłata zapisana bez zmiany salda.", "success")
+        return redirect(url_for("taxes_dashboard", year=tax_year), 303)
+    except (ValueError, TypeError, InvalidOperation, sqlite3.IntegrityError) as exc:
+        db.rollback()
+        flash(str(exc), "error")
+        return redirect(url_for("taxes_dashboard", year=request.form.get("year", fx_today().year)), 303)
+
+
+@app.post("/taxes/payments/<int:payment_id>/year")
+def tax_payment_move_year(payment_id: int):
+    ts_verify_csrf()
+    db = get_db()
+    try:
+        tax_year = int(request.form.get("tax_year", ""))
+        if not 2020 <= tax_year <= 2100:
+            raise ValueError()
+        cursor = db.execute("UPDATE tax_payments SET tax_year=? WHERE id=?", (tax_year, payment_id))
+        if cursor.rowcount != 1:
+            abort(404)
+        db.commit()
+    except (ValueError, TypeError):
+        db.rollback()
+        flash("Podaj poprawny rok rozliczenia.", "error")
+        return redirect(url_for("taxes_dashboard", year=request.form.get("year", fx_today().year)), 303)
+    flash("Zmieniono rok rozliczenia wpłaty. Saldo pozostało bez zmian.", "success")
+    return redirect(url_for("taxes_dashboard", year=tax_year), 303)
 
 
 @app.post("/taxes/payments/<int:payment_id>/delete")
 def tax_payment_delete(payment_id: int):
-    db = get_db(); db.execute("DELETE FROM tax_payments WHERE id=?", (payment_id,)); db.commit()
-    flash("Wpłata została usunięta.", "success")
-    return redirect(url_for("taxes_dashboard", year=request.form.get("year", date.today().year)))
-
+    ts_verify_csrf()
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    payment = db.execute("SELECT * FROM tax_payments WHERE id=?", (payment_id,)).fetchone()
+    if not payment:
+        db.rollback()
+        abort(404)
+    restored = False
+    account = fin_account()
+    # Undo the original debit only if it still belongs to the current balance base.
+    if payment['balance_revision'] and account and payment['balance_revision'] == account.get('revision'):
+        fin_set('account_balance', dict(account, amount=str(q2(Decimal(account['amount'])+Decimal(payment['amount']))),
+                                       adjusted=fin_now(), initial=False))
+        restored = True
+    db.execute("DELETE FROM tax_payments WHERE id=?", (payment_id,))
+    db.commit()
+    flash("Wpłata usunięta. Przywrócono kwotę do salda." if restored else
+          "Wpłata usunięta. Nie zmieniono salda; w razie potrzeby sprawdź je w Finansach.", "success")
+    return redirect(url_for("taxes_dashboard", year=request.form.get("year", fx_today().year)), 303)
 
 @app.route("/dph")
 def dph_dashboard() -> str:
@@ -8058,6 +8171,32 @@ def fin_allocate(amount, reserve, running, target):
                 shortage=sum(p['short'] for p in parts.values()))
 
 
+def fin_tax_rows(tax):
+    liabilities = {'income_tax': tax['annual_tax_after_credit'], 'cssz': tax['cssz'], 'vzp': tax['vzp']}
+    return [
+        dict(key=key, title=title, annual=liabilities[key],
+             paid=tax['income_tax_paid_total'] if key=='income_tax' else tax['paid'][key],
+             remaining=tax['remaining'][key], overpayment=tax['overpayments'][key])
+        for key,title in (('income_tax','Podatek dochodowy (PIT)'), ('cssz','ČSSZ'), ('vzp','VZP'))
+    ]
+
+
+def fin_tax_years(current_year):
+    # Opening an empty historical calculator alone must not invent an old debt.
+    # Consider years with recorded business activity or payments allocated to them.
+    db = get_db()
+    years = {int(r[0]) for r in db.execute("""
+        SELECT invoice_year FROM invoices
+        UNION SELECT CAST(substr(paid_date,1,4) AS INTEGER) FROM invoices WHERE paid_date<>''
+        UNION SELECT CAST(substr(received_date,1,4) AS INTEGER) FROM prop_payouts
+        UNION SELECT COALESCE(tax_year,CAST(substr(payment_date,1,4) AS INTEGER)) FROM tax_payments
+    """) if r[0] is not None and 2020 <= int(r[0]) < current_year}
+    prior = []
+    for year in sorted(years, reverse=True):
+        tax = compute_tax_snapshot(year, persist_settings=False)
+        prior.append(dict(year=year, snapshot=tax, rows=fin_tax_rows(tax)))
+    return prior
+
 def fin_summary(month):
     today = fx_today()
     view = fin_period(month, today)
@@ -8067,20 +8206,16 @@ def fin_summary(month):
     cash = Decimal(account['amount']) if account else Decimal('0.00')
     # Same read-only calculation as the tax dashboard, including employment withholding.
     tax = compute_tax_snapshot(today.year, persist_settings=False)
-    liabilities = {'income_tax': tax['annual_tax_after_credit'], 'cssz': tax['cssz'], 'vzp': tax['vzp']}
-    tax_rows = [
-        dict(key=key, title=title, annual=liabilities[key],
-             paid=tax['income_tax_paid_total'] if key=='income_tax' else tax['paid'][key],
-             remaining=tax['remaining'][key], overpayment=tax['overpayments'][key])
-        for key,title in (('income_tax','Podatek dochodowy (PIT)'), ('cssz','ČSSZ'), ('vzp','VZP'))
-    ]
-    allocation = fin_allocate(cash, tax['remaining_total'], current['running'], current['target'])
+    tax_rows = fin_tax_rows(tax)
+    prior_tax_years = fin_tax_years(today.year)
+    prior_total = sum((p['snapshot']['remaining_total'] for p in prior_tax_years), Decimal('0.00'))
+    allocation = fin_allocate(cash, tax['remaining_total']+prior_total, current['running'], current['target'])
     plan = current['plan']
     items = [(name, Decimal(value), i in plan['reserve_rows'])
              for i, (name, value) in enumerate(plan['costs'])]
     view.update(account=account, cash=cash, allocation=allocation, items=items,
                 as_of=today.isoformat(), current_year=today.year,
-                tax_rows=tax_rows, tax_snapshot=tax,
+                tax_rows=tax_rows, tax_snapshot=tax, prior_tax_years=prior_tax_years, prior_total=prior_total,
                 partial=current['partial'], approximate=current['approximate'])
     return view
 
@@ -8181,7 +8316,7 @@ def fin_post(month):
         fin_set('manual', sorted(ids))
     elif action == 'balance':
         value = fin_account_amount(request.form.get('cash', ''))
-        fin_set('account_balance', dict(amount=str(value), updated=fin_now()))
+        fin_set('account_balance', dict(amount=str(value), updated=fin_now(), revision=secrets.token_urlsafe(24)))
     else:
         abort(400)
     db.commit()
@@ -8246,7 +8381,7 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
      <div><input id="cash" name="cash" type="text" inputmode="decimal" autocomplete="off" maxlength="24" required placeholder="0,00" value="{{ account.amount|replace('.',',') if account else '' }}" aria-describedby="cash-message"><b>CZK</b></div>
      <button class="btn btn-primary" type="submit">Zapisz saldo</button>
     </div>
-    <div id="cash-message" role="status">{% if account %}{{ 'Saldo początkowe' if account.initial else 'Zapisano' }} · {{ account.updated[:16] }}{% else %}Wpisz aktualną kwotę ze wszystkich swoich części rachunku.{% endif %}</div>
+    <div id="cash-message" role="status">{% if account %}{{ 'Saldo początkowe' if account.initial else 'Saldo ręczne' }} · {{ account.updated[:16] }}{% if account.adjusted %} · po wpłacie {{ account.adjusted[:16] }}{% endif %}{% else %}Wpisz aktualną kwotę ze wszystkich swoich części rachunku.{% endif %}</div>
    </form>
    <div class="cash-spend" aria-live="polite">
     <strong>Wolne środki</strong><b id="cash-free">{{ money(a.remaining) }}</b>
@@ -8261,7 +8396,7 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
     {% set part=a.parts.get(key) %}
     <div class="cash-row" data-bucket="{{ key }}" {% if part %}data-goal="{{ (part.goal*100)|int }}"{% endif %}>
      <div><strong><i class="tone-{{ key }}"></i>{{ title }}</strong>
-      <small>{% if key=='tax' %}PIT, ČSSZ i VZP · {{ current_year }}
+      <small>{% if key=='tax' %}PIT, ČSSZ i VZP · {{ current_year }}{% if prior_total %} + poprzednie lata{% endif %}
         {% elif key=='bills' %}Miesiąc kosztów poza rezerwą
         {% elif key=='cushion' %}<span id="cash-months">{{ (part.funded/monthly)|round(2) if monthly else '—' }}</span> mies. pokrycia · cel {{ plan.months }} mies.{% if plan.floor|float>monthly*plan.months %} lub ustalone minimum{% endif %}
         {% else %}Nadwyżka ponad cele{% endif %}</small>
@@ -8275,7 +8410,7 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
     <span>Saldo potrzebne na wszystkie cele <b>{{ money(a.need) }}</b></span>
     <span>Łącznie brakuje <b id="cash-gap">{{ money(a.shortage) }}</b></span>
    </div>
-   <p class="fin-sub">Wpisz łączne saldo w CZK wraz z pieniędzmi na poduszkę i podatki. Po wpływie lub wydatku zastąp je nową kwotą. Aplikacja nie wykonuje przelewów.</p>
+   <p class="fin-sub">Wpisz łączne saldo w CZK wraz z pieniędzmi na poduszkę i podatki. Po zmianie stanu banku możesz nadpisać je nową kwotą. Zapis wpłaty podatkowej może automatycznie pomniejszyć saldo. Aplikacja nie wykonuje przelewów.</p>
    <section class="tax-reserve-breakdown" id="tax-reserve-breakdown" aria-label="Rezerwa według zobowiązań">
     <div class="cash-caption"><h2>Rezerwa podatkowa · {{ current_year }}</h2><a href="{{ url_for('taxes_dashboard',year=current_year) }}">Podatki i składki ↗</a></div>
     <p class="fin-sub">Prognoza roczna z kalkulatora podatków, pomniejszona o zapisane zaliczki i podatek potrącony przez pracodawcę.</p>
@@ -8288,10 +8423,10 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
      <div class="cash-funded"><small>Odłóż</small><span class="tax-remaining">{{ money(row.remaining) }}</span></div>
     </div>
     {% endfor %}
-    <div class="cash-row" data-tax="total"><div><strong>Razem</strong></div>
+    <div class="cash-row" data-tax="total"><div><strong>Razem za {{ current_year }}</strong></div>
      <div><small>Należność roczna</small>{{ money(tax_snapshot.total_obligation) }}</div>
      <div><small>Zapłacono</small>{{ money(tax_snapshot.total_paid) }}</div>
-     <div class="cash-funded"><small>Odłóż</small><span class="tax-remaining">{{ money(a.parts.tax.goal) }}</span></div>
+     <div class="cash-funded"><small>Odłóż</small><span class="tax-remaining">{{ money(tax_snapshot.remaining_total) }}</span></div>
     </div>
     {% if partial or approximate %}
     <p class="fin-note">Sprawdź kompletność ewidencji podatkowej. {% if approximate %}Wypłaty z Ledgera bez dokładnego dopasowania do Prop firmy: {{ approximate }}. Mogą już występować w ewidencji pod inną kwotą lub datą. {% endif %}{% if partial %}Część wypłat ma brak daty lub kursu. {% endif %}Prognoza korzysta tylko z ewidencji podatkowej. <a href="{{ url_for('prop_firms_dashboard',year=current_year) }}">Sprawdź wypłaty ↗</a></p>
@@ -8302,8 +8437,30 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
      {% for note in tax_snapshot.assumptions %}<p class="fin-sub">{{ note }}</p>{% endfor %}
     </details>
     {% endif %}
-    <p class="fin-sub">Kwoty do odłożenia są liczone osobno. Nadpłata jednego zobowiązania nie zmniejsza innych dopłat. Prognoza obejmuje wyłącznie bieżący rok i zależy od kompletności zapisów.</p>
+    <p class="fin-sub">Kwoty do odłożenia są liczone osobno. Nadpłata jednego zobowiązania nie zmniejsza innych dopłat. Prognoza zależy od kompletności zapisów. Kwoty dotyczą roku rozliczenia, a nie roku przelewu.</p>
    </section>
+   {% for prior in prior_tax_years %}
+   <section class="tax-reserve-breakdown tax-prior-year" data-tax-year="{{ prior.year }}" aria-label="Zobowiązania za {{ prior.year }}">
+    <div class="cash-caption"><h2>Rozliczenie za {{ prior.year }} r.</h2><a href="{{ url_for('taxes_dashboard',year=prior.year) }}">Wpłaty i rozliczenie ↗</a></div>
+    <p class="fin-sub">Pozostałe zobowiązania za poprzedni rok nadal wchodzą do całkowitej rezerwy, niezależnie od daty zapłaty.</p>
+    <div class="cash-row cash-labels" aria-hidden="true"><span>Zobowiązanie</span><span>Należność roczna</span><span>Zapłacono</span><span>Odłóż</span></div>
+    {% for row in prior.rows %}
+    <div class="cash-row" data-prior-tax="{{ row.key }}">
+     <div><strong>{{ row.title }}</strong>{% if row.overpayment %}<small>Nadpłata {{ money(row.overpayment) }}</small>{% endif %}</div>
+     <div><small>Należność roczna</small>{{ money(row.annual) }}</div>
+     <div><small>Zapłacono</small>{{ money(row.paid) }}</div>
+     <div class="cash-funded"><small>Odłóż</small><span class="tax-remaining">{{ money(row.remaining) }}</span></div>
+    </div>
+    {% endfor %}
+    <div class="cash-row" data-prior-tax="total"><div><strong>Razem za {{ prior.year }}</strong></div>
+     <div><small>Należność roczna</small>{{ money(prior.snapshot.total_obligation) }}</div>
+     <div><small>Zapłacono</small>{{ money(prior.snapshot.total_paid) }}</div>
+     <div class="cash-funded"><small>Odłóż</small><span class="tax-remaining">{{ money(prior.snapshot.remaining_total) }}</span></div>
+    </div>
+    {% if prior.snapshot.warnings %}<details><summary>Uwagi do prognozy {{ prior.year }}</summary>{% for w in prior.snapshot.warnings %}<p class="fin-note">{{ w }}</p>{% endfor %}</details>{% endif %}
+   </section>
+   {% endfor %}
+   {% if prior_tax_years %}<div class="cash-summary"><span>Łącznie do odłożenia na wszystkie lata <b data-tax-all-years>{{ money(a.parts.tax.goal) }}</b></span></div>{% endif %}
    <div class="cash-details">
     <details><summary>Na co idą bieżące wydatki?</summary>
      {% for name,n,reserved in items if n>0 %}<div class="fin-pair"><span>{{ name }}{% if reserved %}<small>Opłacane z rezerwy</small>{% endif %}</span><b>{{ money(n) }}</b></div>{% endfor %}
@@ -8623,6 +8780,10 @@ EMBEDDED_CSS += r"""
 @media(max-width:730px){.wallet-head,.cash-details{grid-template-columns:1fr;gap:14px}.cash-spend{border-left:0;border-top:1px solid #ffffff47;padding:12px 0 0}.cash-spend strong{margin:0}.cash-spend div{margin-top:3px}.wallet .btn-primary{min-height:44px;padding:9px 12px}.cash-row{grid-template-columns:repeat(3,minmax(0,1fr));text-align:left;gap:7px}.cash-row>div:first-child{grid-column:1/-1}.cash-labels{display:none}.cash-row>div:not(:first-child) small{display:block;font-size:11px;letter-spacing:0;font-weight:500}.cash-row>div:not(:first-child){font-size:13px}.cash-row>div:last-child{text-align:right}.cash-row .cash-funded{text-align:center}.cash-caption{gap:4px}.cash-body,.wallet-head{padding:15px}.cash-summary{gap:5px}.cash-summary b{margin-left:0}.cash-details{font-size:13px}}
 @media(max-width:420px){.cash-edit{flex-direction:column;align-items:stretch;gap:8px}.fin #cash{font-size:19px}.cash-row>div:not(:first-child){font-size:12px}.cash-body{padding:12px}}
 .cash-summary b{display:inline-block;white-space:nowrap}
+.tax-prior-year{border-left:3px solid #a96c31;padding-left:12px}
+.tax-year-edit{display:flex;align-items:center;gap:6px}.tax-year-edit input{min-width:80px;width:90px}
+.tax-deduct{display:flex;align-items:center;gap:8px;font-weight:600;margin-bottom:6px}
+.tax-deduct input[type=checkbox]{width:18px;height:18px;flex:none}
 .tax-reserve-breakdown{border-top:1px solid var(--line);margin-top:16px;padding-top:16px}
 .tax-reserve-breakdown .cash-row>div:first-child small{margin-left:0}
 .tax-reserve-breakdown .cash-row .cash-funded{text-align:right}
@@ -8900,7 +9061,7 @@ def run_finance_tests():
             expected = compute_tax_snapshot(year, persist_settings=False)
             for month in (f'{year}-01',f'{year}-12',f'{year-1}-12'):
                 f = fin_summary(month)
-                assert f['allocation']['parts']['tax']['goal']==expected['remaining_total']
+                assert f['allocation']['parts']['tax']['goal']==expected['remaining_total']+f['prior_total']
                 assert {r['key']:r['remaining'] for r in f['tax_rows']}==expected['remaining']
                 assert f['tax_rows'][0]['paid']==expected['income_tax_paid_total']
         assert client.post('/finanse',data={'action':'token'}).status_code==400
@@ -8913,6 +9074,24 @@ def run_finance_tests():
             assert res.status_code==200 and 'name="action" value="confirm"' not in res.text
             with app.app_context():
                 assert fin_account()['amount']==expected
+        # One payment uses its liability year; the account action is idempotent.
+        client.post('/finanse',data={'action':'balance','cash':'2000','_ts_csrf':csrf})
+        year=fx_today().year
+        key=secrets.token_urlsafe(32)
+        payload=dict(year=year,tax_year=year-1,payment_date=fx_today().isoformat(),
+                     payment_type='cssz',amount='100',deduct_balance='1',submission_key=key,_ts_csrf=csrf)
+        for _ in range(2):
+            assert client.post('/taxes/payments/add',data=payload).status_code==303
+        with app.app_context():
+            db=get_db()
+            payment=db.execute('SELECT * FROM tax_payments WHERE submission_key=?',(key,)).fetchone()
+            assert payment['tax_year']==year-1 and fin_account()['amount']=='1900.00'
+            pid=payment['id']
+            assert not any(p['id']==pid for p in compute_tax_snapshot(year,persist_settings=False)['payments'])
+            assert any(p['id']==pid for p in compute_tax_snapshot(year-1,persist_settings=False)['payments'])
+        client.post(f'/taxes/payments/{pid}/delete',data={'year':year-1,'_ts_csrf':csrf})
+        with app.app_context():
+            assert fin_account()['amount']=='2000.00'
         reply=client.post('/finanse',data={'action':'token','_ts_csrf':csrf})
         key=re.search(r'value="(pl_[A-Za-z0-9_-]{43})"',reply.text).group(1)
         headers={'Origin':'null','Authorization':'Bearer '+key}
