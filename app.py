@@ -1162,6 +1162,7 @@ EMBEDDED_TEMPLATES["base.html"] = r"""<!doctype html>
             <a href="{{ url_for('invoices_list') }}">Faktury</a>
             <a href="{{ url_for('contractors_list') }}">Kontrahenci</a>
             <a href="{{ url_for('projects_list') }}">Projekty</a>
+            <a href="{{ url_for('finance_dashboard') }}">Finanse</a>
             <a href="{{ url_for('taxes_dashboard') }}">Podatki i składki</a>
             <a href="{{ url_for('dph_dashboard') }}">DPH / UE</a>
             <a href="{{ url_for('company_edit') }}">Moja firma</a>
@@ -3110,6 +3111,8 @@ def v72_track_database_state():
 
 @app.after_request
 def v72_sync_database_after_change(response):
+    if request.endpoint == "finance_push":  # snapshot is persisted before returning success
+        return response
     if not REMOTE_DB_ENABLED or response.status_code >= 500:
         return response
     try:
@@ -3135,6 +3138,8 @@ def v82_no_private_cache(response):
 
 @app.before_request
 def v7_auth_guard():
+    if request.endpoint == "finance_push":  # uses its own write-only token
+        return None
     # PWA assets i logowanie muszą działać przed zalogowaniem.
     allowed = {"login", "manifest", "service_worker", "app_icon", "static", "health"}
     if not APP_PASSWORD or request.endpoint in allowed:
@@ -3767,6 +3772,34 @@ def prop_payout_new() -> str:
         flash("Najpierw dodaj prop firmę.", "error"); return redirect(url_for("prop_firm_new"))
     selected_firm = next((f for f in firms if str(f["id"]) == request.args.get("firm_id")), firms[0])
     payout = {"id": None, "prop_firm_id": selected_firm["id"], "payout_identifier": "", "received_date": date.today().isoformat(), "currency": "USD", "gross_amount": "", "operator_fee": "0", "net_amount": "", "czk_rate": "", "income_czk": "", "linked_invoice_id": request.args.get("invoice_id", ""), "tax_classification": selected_firm["default_tax_classification"], "qualification_status": selected_firm["qualification_status"], "dph_treatment": selected_firm["dph_treatment"], "notes": ""}
+    if 'ledger' in request.args:
+        if CLOUD_MODE and not APP_PASSWORD:
+            abort(503)
+        try:
+            year = int(request.args.get('year',''))
+            fin_check(2000 <= year <= 2099)
+        except ValueError:
+            abort(400)
+        candidates, unmatched, _, _, _ = fin_payouts(fin_get('ledger'), year, [], Decimal(0))
+        candidate = next((p for p in candidates if p['source']=='ledger' and p['estimated']
+                          and p['day'].startswith(str(year))
+                          and hashlib.sha256(p['ident'].encode()).hexdigest()==request.args['ledger']),None)
+        if not candidate or any(m['received_date']==candidate['day'] and
+                fin_key(m['firm_name'])==fin_key(candidate['firm']) for m in unmatched):
+            flash('Sprawdź istniejący wpis lub odśwież dane Ledgera przed dodaniem payoutu.', 'error')
+            return redirect(url_for('prop_firms_dashboard',year=year))
+        profiles = [f for f in firms if fin_key(f['name'])==fin_key(candidate['firm'])]
+        if len(profiles)!=1:
+            flash('Dopasuj nazwę aktywnej prop firmy w ewidencji do wpisu z Ledgera.', 'error')
+            return redirect(url_for('prop_firms_dashboard',year=year))
+        profile = profiles[0]
+        if request.method=='GET':
+            flash('Szkic z Prop Ledgera. Sprawdź datę, kwoty, kurs i powiązanie z fakturą przed zapisaniem.', 'success')
+        payout.update(received_date=candidate['day'],gross_amount=str(candidate['gross']),
+                      operator_fee=str(candidate['gross']-candidate['net']),net_amount=str(candidate['net']),
+                      prop_firm_id=profile['id'],tax_classification=profile['default_tax_classification'],
+                      qualification_status=profile['qualification_status'],dph_treatment=profile['dph_treatment'])
+
     invoices = available_prop_invoices()
     if request.method == "POST":
         try: payout = prop_payout_payload()
@@ -6013,6 +6046,7 @@ def import_database():
         init_v83_module()
         init_timesheets_module()
         init_daily_hours_module()
+        init_finance_module()
         contractor_count = get_db().execute("SELECT COUNT(*) AS c FROM contractors").fetchone()["c"]
         backup_note = f" Poprzednia baza: {backup_path.name}." if backup_path else ""
         flash(f"Baza została zaimportowana. Wczytano {contractor_count} kontrahentów.{backup_note}", "success")
@@ -7693,6 +7727,805 @@ EMBEDDED_CSS += r'''
 @media(max-width:700px){.worklog-invoice-action{align-items:stretch;flex-direction:column}.worklog-invoice-action button{width:100%}}
 '''
 
+# Finanse: a private planning ledger, separate from invoice and tax records.
+import hashlib
+import json
+from contextlib import closing
+from zoneinfo import ZoneInfo
+
+
+def init_finance_module():
+    db = get_db()
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='finance_state'").fetchone():
+        return
+    if DB_PATH.exists() and DB_PATH.stat().st_size:
+        copy = create_database_backup('przed_finansami')
+        with closing(sqlite3.connect(copy)) as backup:
+            if backup.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+                raise RuntimeError('Weryfikacja kopii przed dodaniem modułu Finanse nie powiodła się.')
+        if REMOTE_DB_ENABLED and not upload_file_to_supabase(copy, 'backups/' + copy.name):
+            raise RuntimeError('Nie zapisano kopii sprzed dodania modułu Finanse.')
+    db.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS finance_state(k TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS finance_savings(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, receipt TEXT UNIQUE,
+            amount TEXT NOT NULL, booked TEXT NOT NULL, label TEXT NOT NULL);
+        COMMIT;
+    """)
+
+
+def fin_get(key, default=None):
+    row = get_db().execute('SELECT value FROM finance_state WHERE k=?', (key,)).fetchone()
+    return json.loads(row[0]) if row else default
+
+
+def fin_set(key, value):
+    get_db().execute('INSERT OR REPLACE INTO finance_state(k,value) VALUES (?,?)',
+                     (key, json.dumps(value, ensure_ascii=False, allow_nan=False)))
+
+
+def fin_check(condition):
+    if not condition:
+        raise ValueError('Sprawdź dane, daty, walutę oraz zakres kwot.')
+
+
+def fin_num(value, maximum=1000000000, signed=False, places=2):
+    text = str(value).strip().replace(',', '.')
+    fin_check(re.fullmatch(r'-?[0-9]{1,10}(?:\.[0-9]{1,16})?', text))
+    number = Decimal(text)
+    fin_check((-maximum if signed else 0) <= number <= maximum)
+    return number.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+
+
+def fin_text(value, size=120):
+    fin_check(isinstance(value, str) and 0 < len(value.strip()) <= size and value.isprintable())
+    return value.strip()
+
+
+def fin_builder(*values):
+    for value in values:
+        text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+        if 'builder' in re.split(r'[\W_]+', text) or re.sub(r'[\W_]', '', text) == 'builder':
+            return True
+    return False
+
+
+def fin_date(value, allow_month=True):
+    if value == '':
+        return ''
+    fin_check(isinstance(value, str))
+    if allow_month and len(value) == 7:
+        fin_date(value + '-01', False)
+    else:
+        fin_check(re.fullmatch(r'20[0-9]{2}-[0-9]{2}-[0-9]{2}', value))
+        date.fromisoformat(value)
+    return value
+
+
+def fin_plan(raw):
+    fin_check(isinstance(raw, dict) and isinstance(raw.get('costs'), list) and len(raw['costs']) <= 80)
+    costs = []
+    for item in raw['costs']:
+        fin_check(isinstance(item, (list, tuple)) and len(item) == 2)
+        label, amount = item
+        if not label and not amount:
+            continue
+        costs.append([fin_text(label, 70), str(fin_num(amount))])
+    months = str(raw.get('months'))
+    fin_check(months.isdigit() and len(months) <= 2 and 1 <= int(months) <= 60)
+    reserve_rows = raw.get('reserve_rows', [i for i,(name,_) in enumerate(costs) if name.casefold() in ('čssz','cssz','vzp','pit')])
+    fin_check(isinstance(reserve_rows,list) and all(type(i) is int and 0 <= i < len(costs) for i in reserve_rows))
+    return dict(costs=costs, reserve_rows=reserve_rows, months=int(months), floor=str(fin_num(raw.get('floor'))),
+                tax=str(fin_num(raw.get('tax'), 100)), share=str(fin_num(raw.get('share'), 100)),
+                rate=str(fin_num(raw.get('rate') or 0, 1000, places=6)))
+
+
+def fin_normalize(source):
+    """Keep only USD cash entries, never the trading diary, notes or credentials."""
+    fin_check(isinstance(source, dict) and source.get('version') == 1 and source.get('currency') == 'USD')
+    clean = {}
+    for key in ('unknown', 'review', 'pending'):
+        count = source.get(key, 0)
+        fin_check(type(count) is int and 0 <= count <= 1000000)
+        clean[key] = count
+    for key in ('costs', 'received'):
+        rows = source.get(key)
+        fin_check(isinstance(rows, list) and len(rows) <= 10000)
+        seen = set()
+        clean[key] = []
+        for raw in rows:
+            fin_check(isinstance(raw, dict))
+            if fin_builder(*(raw.get(k) for k in ('id','firm','name','accountName','accountId','source','label'))):
+                continue
+            if raw.get('status') == 'pending':
+                continue
+            ident = fin_text(raw.get('id'), 200)
+            fin_check(ident not in seen and raw.get('currency', 'USD') == 'USD')
+            seen.add(ident)
+            cost = key == 'costs'
+            amount = fin_num(raw.get('amount'), signed=cost)
+            day = fin_date(raw.get('date'), allow_month=cost)
+            entry = dict(id=ident, firm=fin_text(raw.get('firm')), date=day, amount=str(amount))
+            if cost:
+                entry['label'] = fin_text(raw.get('label', 'Konto'))
+            else:
+                fee = fin_num(raw.get('fee', 0))
+                gross = fin_num(raw.get('gross', amount+fee))
+                fin_check(amount > 0 and gross == amount + fee)
+                month = fin_date(raw.get('month', ''))
+                fin_check(len(month) in (0, 7))
+                entry.update(gross=str(gross), fee=str(fee), month=month)
+            clean[key].append(entry)
+        clean[key].sort(key=lambda row: (row['date'], row['id']))
+    return clean
+
+
+def fin_now():
+    return datetime.now(ZoneInfo('Europe/Prague')).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def fin_store(source, method, starter=None):
+    data = fin_normalize(source)
+    old = fin_get('ledger')
+    if old != data:
+        if old is not None:
+            fin_set('previous', old)
+        fin_set('ledger', data)
+        fin_set('sync', dict(time=fin_now(), method=method))
+    if starter is not None and fin_get('plan') is None:
+        fin_set('plan', fin_plan(starter))
+
+
+@app.before_request
+def finance_protect():
+    if CLOUD_MODE and not APP_PASSWORD and (request.endpoint or '').startswith('finance_'):
+        abort(503, description='Skonfiguruj logowanie, aby korzystać z finansów.')
+
+
+@app.route('/finanse/ledger', methods=['POST', 'OPTIONS'], provide_automatic_options=False)
+def finance_push():
+    # A file:// tab has a null origin. It has no session access. A separate, revocable,
+    # write-only token authenticates only this endpoint, including same-origin POSTs.
+    if request.headers.get('Origin') != 'null':
+        abort(403)
+    def reply(status):
+        res = Response(status=status)
+        res.headers.update({'Access-Control-Allow-Origin':'null', 'Vary':'Origin',
+                            'Access-Control-Allow-Headers':'Authorization, Content-Type',
+                            'Access-Control-Allow-Methods':'POST, OPTIONS',
+                            'Access-Control-Max-Age':'600'})
+        return res
+    if request.method == 'OPTIONS':
+        return reply(204)
+    auth = request.headers.get('Authorization','')
+    if not re.fullmatch(r'Bearer pl_[A-Za-z0-9_-]{43}', auth):
+        return reply(401)
+    if not request.is_json or not request.content_length or request.content_length > 3000000:
+        return reply(400)
+    fingerprint = hashlib.sha256(auth[7:].encode()).hexdigest()
+    db = get_db()
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        if not hmac.compare_digest(fin_get('token',''), fingerprint):
+            db.rollback()
+            return reply(401)
+        packet = request.get_json(silent=True)
+        fin_check(isinstance(packet,dict))
+        fin_store(packet.get('ledger'), 'Automatycznie', packet.get('starter'))
+        db.commit()
+    except (ValueError, TypeError, RecursionError, InvalidOperation):
+        db.rollback()
+        return reply(422)
+    # Ensure successful pushes also persist on an ephemeral Render filesystem.
+    if REMOTE_DB_ENABLED and (db.total_changes or app.config.get('FINANCE_RETRY')):
+        app.config['FINANCE_RETRY'] = True
+        if not upload_remote_database():
+            return reply(503)
+        app.config['FINANCE_RETRY'] = False
+    return reply(204)
+
+
+def fin_key(name):
+    key = re.sub(r'[\W_]', '', str(name).casefold())
+    if key in ('lucid','lucidflex','luciddaily','lucidtrading'):
+        return 'lucid'
+    if key in ('myfundedfutures','mff','myfundedfuturesmff'):
+        return 'mff'
+    if key in ('tradeify','tradeifyselect'):
+        return 'tradeify'
+    return key
+
+
+def fin_payouts(ledger, year, manual, rate):
+    """When connected the complete Ledger snapshot owns USD. One match per receipt,
+    even when several payouts from the same firm have the same date and amount."""
+    payouts, unmatched, missing, warnings = [], [], [], []
+    available = {}
+    recent = []
+    items, notices = prop_payout_rows(year)
+    warnings.extend(notices)
+    if ledger and manual:
+        # Match prior years too so that an opt-in unpaired receipt can consume
+        # outstanding costs once, even when it subsequently becomes paired.
+        items.extend(dict(r) for r in get_db().execute("""SELECT p.*, f.name AS firm_name FROM prop_payouts p
+            JOIN prop_firms f ON f.id=p.prop_firm_id WHERE p.currency='USD' AND p.received_date<?
+            ORDER BY p.received_date,p.id""", (str(year)+'-01-01',)))
+    for row in items:
+        if fin_builder(row['firm_name'], row['payout_identifier']):
+            continue
+        if row['currency'] == 'USD' and row['received_date'].startswith(str(year)):
+            recent.append(Decimal(row['czk_rate']))
+        if ledger is not None and row['currency'] == 'USD':
+            key = (fin_key(row['firm_name']), row['received_date'], q2(Decimal(row['net_amount'])))
+            available.setdefault(key, []).append(row)
+            continue
+        payouts.append(fin_manual(row))
+    if not rate:
+        rate = next((x for x in reversed(recent) if x > 0), Decimal(0))
+    if not rate and ledger:
+        for r in get_db().execute("""SELECT p.czk_rate, p.payout_identifier, f.name FROM prop_payouts p
+              JOIN prop_firms f ON f.id=p.prop_firm_id WHERE p.currency='USD' AND p.received_date<?
+              ORDER BY p.received_date DESC,p.id DESC""", (str(year)+'-01-01',)):
+            if not fin_builder(r['name'],r['payout_identifier']):
+                fx = decimal_rate('USD', r['czk_rate'])
+                if fx and fx>0:
+                    rate = fx
+                    break
+    if ledger is not None:
+        for p in ledger['received']:
+            day = p['date']
+            if not day:
+                missing.append(p)
+                continue
+            if int(day[:4]) > year:
+                continue
+            net = Decimal(p['amount'])
+            matches = available.get((fin_key(p['firm']), day, net), [])
+            pair = matches.pop(0) if matches else None
+            fx = Decimal(pair['czk_rate']) if pair else rate
+            payouts.append(dict(source='ledger', ident=p['id'], firm=p['firm'], day=day,
+                                reported=p['month'], currency='USD', gross=Decimal(p['gross']),
+                                net=net, rate=fx, estimated=not pair, pair=pair,
+                                ref='ledger:'+p['id']))
+        for matches in available.values():
+            for row in matches:
+                included = row['id'] in manual
+                if row['received_date'].startswith(str(year)):
+                    unmatched.append(dict(row, included=included))
+                if included:
+                    payouts.append(fin_manual(row))
+    return payouts, unmatched, missing, warnings, rate
+
+
+def fin_manual(p):
+    return dict(source='manual', ident=p['id'], ref='manual:'+str(p['id']), day=p['received_date'],
+                firm=p['firm_name'], currency=p['currency'], gross=Decimal(p['gross_amount']),
+                net=Decimal(p['net_amount']), rate=Decimal(p['czk_rate']), estimated=False, pair=p, reported='')
+
+
+def fin_split(receipts, costs, tax, share):
+    """Recover eligible expenses once, in USD, before splitting the remainder.
+    A credit offsets later costs. Order is deterministic, including same-day ties."""
+    zero = Decimal('0.00')
+    debt = zero
+    events = [(r['day'], 1, r['ref'], r) for r in receipts]
+    events += [(c['date']+'-01' if len(c['date'])==7 else c['date'], 0, c['id'], c)
+               for c in costs]
+    for _, is_cash, _, r in sorted(events):
+        if not is_cash:
+            debt += Decimal(r['amount'])
+            continue
+        reserve = q2(r['gross'] * tax / 100)
+        available = max(zero, r['net'] - reserve)
+        recovered = zero
+        if r['currency'] == 'USD' and r['source'] != 'invoice':
+            recovered = min(available, max(zero, debt))
+            debt -= recovered
+        saving = q2((available - recovered) * share / 100)
+        free = r['net'] - reserve - recovered - saving
+        r.update(reserve=reserve, recovered=recovered, saving=saving, free=free)
+        r['czk'] = {key:q2(r[key]*r['rate']) for key in ('gross','net','reserve','recovered','saving')}
+        r['czk']['free'] = r['czk']['net'] - sum(r['czk'][k] for k in ('reserve','recovered','saving'))
+    return q2(debt)
+
+
+
+def fin_summary(month):
+    year = int(month[:4])
+    today = fx_today()
+    plan = fin_get('plan')
+    configured = plan is not None
+    if not configured:
+        settings = ensure_tax_settings(today.year, persist=False)
+        plan = fin_plan(dict(costs=[['Mieszkanie',0],['Jedzenie i zakupy',0],['Transport',0],
+                                    ['Telefon i internet',0],['Stałe koszty firmy',0],
+                                    ['ČSSZ',settings.get('cssz_monthly_advance') or 0],
+                                    ['VZP',settings.get('vzp_monthly_advance') or 0]],
+                             months=6, floor=0, tax=16, share=50, rate=0))
+    monthly = sum((Decimal(x[1]) for x in plan['costs']), Decimal(0))
+    running = sum((Decimal(x[1]) for i,x in enumerate(plan['costs']) if i not in plan['reserve_rows']), Decimal(0))
+    target = max(Decimal(plan['floor']), monthly*plan['months'])
+    db = get_db()
+    ledger = fin_get('ledger')
+    rows, unmatched, missing, warnings, rate = fin_payouts(
+        ledger, year, fin_get('manual', []), Decimal(plan['rate']))
+    invoices, notes = tax_invoice_rows(year, 'paid')
+    warnings.extend(notes)
+    for inv in invoices:
+        if fin_builder(inv['contractor_name']):
+            continue
+        rows.append(dict(source='invoice', ref='inv:'+str(inv['id']), day=inv['recognized_date'],
+                         firm=inv['invoice_number'], reported='', net=inv['value_czk'], gross=inv['value_czk'],
+                         currency='CZK', rate=Decimal(1), estimated=False, pair=None))
+    costs = [r for r in (ledger or {}).get('costs', []) if r['date'][:7] <= month]
+    debt = fin_split([r for r in rows if r['day'][:7] <= month], costs,
+                     Decimal(plan['tax']), Decimal(plan['share']))
+    annual = [r for r in rows if r['day'].startswith(str(year))]
+    later = [r for r in annual if r['day'][:7] > month]
+    # The annual reserve includes the whole year, irrespective of the displayed month.
+    fin_split(later, [], Decimal(plan['tax']), Decimal(plan['share']))
+    if any(not r['rate'] for r in annual):
+        warnings.append('Brak kursu USD. Wpisz kurs w planie. Sumy w CZK nie obejmują wpływów bez kursu.')
+    if missing:
+        warnings.append(f'Payouty bez daty wpływu ({len(missing)}) nie wchodzą do obliczeń. Uzupełnij daty w Ledgerze.')
+    if any(len(r['date']) < 10 for r in costs):
+        warnings.append('Koszty bez dnia liczę od początku miesiąca, a bez miesiąca jako koszt początkowy.')
+    history = [dict(r) for r in db.execute('SELECT * FROM finance_savings ORDER BY id DESC')]
+    savings = sum((Decimal(r['amount']) for r in history), Decimal(0))
+    gap = max(Decimal(0), target - savings)
+    saved = {r['receipt']:Decimal(r['amount']) for r in history if r['receipt']}
+    current = sorted((r for r in annual if r['day'].startswith(month)), key=lambda r:(r['day'],r['ref']))
+    left = gap
+    for r in current:
+        other = 'manual:'+str(r['pair']['id']) if r['pair'] else None
+        r['saved'] = saved.get(r['ref'],saved.get(other))
+        if r['source']=='ledger' and not r['pair']:
+            r['draft'] = hashlib.sha256(r['ident'].encode()).hexdigest()
+            r['conflict'] = any(m['received_date']==r['day'] and fin_key(m['firm_name'])==fin_key(r['firm']) for m in unmatched)
+        suggestion = min(left, r['czk']['saving']) if target else r['czk']['saving']
+        r['suggestion'] = r['saved'] if r['saved'] is not None else suggestion
+        if r['saved'] is None:
+            left = max(Decimal(0), left - suggestion)
+        r['available'] = r['czk']['free'] + r['czk']['saving'] - r['suggestion']
+    total = {k:sum((r['czk'][k] for r in current), Decimal(0)) for k in ('net','reserve','recovered')}
+    total['save'] = sum((r['suggestion'] for r in current if r['saved'] is None),Decimal(0))
+    total['done'] = sum((r['saved'] or Decimal(0) for r in current),Decimal(0))
+    total['free'] = sum((r['available'] for r in current),Decimal(0))
+    booked = db.execute("SELECT payment_type,amount FROM tax_payments WHERE substr(payment_date,1,4)=?",
+                        (str(year),)).fetchall()
+    paid = {k:sum((parse_decimal(r['amount']) for r in booked if r['payment_type']==k),Decimal(0))
+            for k in ('income_tax','vzp','cssz')}
+    provision = sum((r['czk']['reserve'] for r in annual),Decimal(0))
+    balance = provision - sum(paid.values())
+    spent = [r for r in costs if r['date'].startswith(month)]
+    return dict(plan=plan, configured=configured, month=month, year=year, monthly=monthly, target=target, running=running,
+                savings=savings, gap=gap, history=history, provision=provision, paid=paid, balance=balance,
+                ledger=ledger, sync=fin_get('sync'), connected=bool(fin_get('token')), rate=rate,
+                previous=bool(fin_get('previous')), rows=current[::-1], total=total, warnings=warnings,
+                unmatched=unmatched, estimated=sum(1 for r in annual if r['estimated']),
+                expenses=costs[::-1], spent=sum((Decimal(r['amount']) for r in spent),Decimal(0)),
+                costs_total=sum((Decimal(r['amount']) for r in costs),Decimal(0)), debt=debt,
+                paid_total=sum(paid.values()), months=sorted({r['day'][:7] for r in annual},reverse=True),
+                token=None)
+
+
+def fin_post(month):
+    action = request.form.get('action')
+    db = get_db()
+    db.execute('BEGIN IMMEDIATE')
+    token = None
+    if action == 'plan':
+        names, amounts = request.form.getlist('name'), request.form.getlist('amount')
+        fin_check(len(names) == len(amounts))
+        reserved = [int(i) for i in request.form.getlist('reserved')]
+        fin_set('plan', fin_plan(dict(request.form.to_dict(), costs=list(zip(names, amounts)), reserve_rows=reserved)))
+    elif action == 'token':
+        token = 'pl_' + secrets.token_urlsafe(32)
+        fin_set('token', hashlib.sha256(token.encode()).hexdigest())
+    elif action == 'revoke':
+        fin_set('token','')
+    elif action == 'import':
+        raw = request.form.get('snapshot','')
+        fin_check(0 < len(raw) <= 3000000)
+        fin_store(json.loads(raw), 'Plik JSON')
+    elif action == 'undo':
+        old = fin_get('previous')
+        fin_check(old is not None)
+        fin_set('token','')
+        fin_set('previous',fin_get('ledger'))
+        fin_set('ledger',old)
+        fin_set('sync',dict(method='Przywrócono kopię',time=fin_now()))
+    elif action == 'include':
+        ident = int(request.form.get('id',''))
+        fin_check(any(r['id']==ident for r in fin_summary(month)['unmatched']))
+        ids = set(fin_get('manual',[]))
+        if request.form.get('include') == '1':
+            ids.add(ident)
+        else:
+            ids.discard(ident)
+        fin_set('manual', sorted(ids))
+    elif action in ('confirm','deposit','withdraw'):
+        ident = None
+        value = fin_num(request.form.get('value'))
+        label = 'Wpłata własna'
+        if action == 'confirm':
+            ident = request.form.get('ref')
+            row = next((r for r in fin_summary(month)['rows'] if r['ref']==ident), None)
+            fin_check(row and row['saved'] is None and row['suggestion']==value)
+            label = row['firm']+' · '+row['day']
+        elif action == 'withdraw':
+            label = 'Wypłata z poduszki'
+            value = -value
+        fin_check(value != 0)
+        existing = sum((Decimal(r[0]) for r in db.execute('SELECT amount FROM finance_savings')), Decimal(0))
+        fin_check(value + existing >= 0)
+        db.execute('INSERT INTO finance_savings(receipt,amount,booked,label) VALUES (?,?,?,?)',
+                   (ident,str(value),fin_now(),label))
+    elif action == 'reverse':
+        ident = int(request.form.get('id',''))
+        last = db.execute('SELECT MAX(id) FROM finance_savings').fetchone()[0]
+        fin_check(ident == last)
+        db.execute('DELETE FROM finance_savings WHERE id=?',(ident,))
+    else:
+        abort(400)
+    db.commit()
+    return token
+
+
+@app.route('/finanse', methods=['GET', 'POST'])
+def finance_dashboard():
+    month = request.args.get('month') or fx_today().isoformat()[:7]
+    try:
+        fin_check(len(month)==7 and fin_date(month))
+    except ValueError:
+        abort(400)
+    token = None
+    if request.method == 'POST':
+        ts_verify_csrf()
+        try:
+            token = fin_post(month)
+            if not token:
+                flash('Zapisano zmiany w finansach.', 'success')
+        except (ValueError,TypeError,InvalidOperation,RecursionError,sqlite3.IntegrityError):
+            get_db().rollback()
+            flash('Nie zapisano zmian. Sprawdź dane, kwoty i daty. Jeśli wpis był już zatwierdzony, odśwież widok.', 'error')
+        if not token:
+            return redirect(url_for('finance_dashboard',month=month),303)
+    view = fin_summary(month)
+    view['token'] = token
+    return render_template('finance.html', **view)
+
+
+
+EMBEDDED_TEMPLATES["finance.html"] = r"""
+{% extends "base.html" %}
+{% block title %}Finanse · Faktury OSVČ{% endblock %}
+{% block content %}
+{% macro csrf(action='') %}<input type="hidden" name="_ts_csrf" value="{{ ts_csrf_token() }}">{% if action %}<input type="hidden" name="action" value="{{ action }}">{% endif %}{% endmacro %}
+{% macro money(n) %}{{ n|money('CZK') }}{% endmacro %}
+{% macro split_input(key, text, high, step='0.01') %}<label class="field"><span>{{ text }}</span><input name="{{ key }}" type="number" step="{{ step }}" min="{{ 1 if key=='months' else 0 }}" max="{{ high }}" value="{{ plan[key] }}" required></label>{% endmacro %}
+<div class="fin">
+ <header class="page-header">
+   <div><h1>Finanse</h1><div class="fin-sub">Budżet w CZK · wpływy według daty otrzymania</div></div>
+   <div class="fin-line">
+    <button class="btn btn-light" data-show="connection"><i class="fin-dot {{ 'on' if connected }}"></i>Prop Ledger</button>
+    <button class="btn btn-primary" data-show="budget">Edytuj plan i koszty</button>
+   </div>
+ </header>
+ {% if token %}
+ <section class="fin-card fin-key">
+  <h2>Połącz Prop Ledger</h2>
+  <p>Skopiuj klucz teraz. W lokalnym Prop Ledgerze wybierz <b>Faktury</b>, wklej klucz i kliknij <b>Połącz i wyślij</b>. Poprzedni klucz wygasł.</p>
+  <div class="fin-line"><input readonly id="fin-key" aria-label="Klucz synchronizacji" value="{{ token }}"><button class="btn btn-primary" id="copy-key">Kopiuj klucz</button><a class="btn btn-light" href="{{ url_for('finance_dashboard',month=month) }}">Ukryj</a></div>
+ </section>
+ {% endif %}
+ <div class="fin-grid">
+  <section class="fin-card fin-hero">
+   <div class="fin-between"><h2>Poduszka finansowa</h2><span class="fin-tag">Cel · {{ plan.months }} mies.</span></div>
+   <div class="fin-amount">{{ money(savings) }}</div>
+   <div>z {{ money(target) }}{% if not configured %} · plan wstępny{% endif %}</div>
+   <progress value="{{ [savings,target]|min }}" max="{{ target or 1 }}" aria-label="Realizacja celu"></progress>
+   <div class="fin-between"><span>{{ (savings/monthly)|round(2) if monthly else '—' }} mies. pokrycia</span><strong>{{ 'Brakuje ' ~ money(gap) if gap else ('Cel osiągnięty' if target else 'Ustaw cel') }}</strong></div>
+   <button data-show="savings" class="btn btn-small">Saldo i przelewy</button>
+  </section>
+  <section class="fin-card">
+   <h2>Rezerwa podatkowa · {{ year }}</h2>
+   <div class="fin-amount">{{ money([0,balance]|max) }}</div>
+   <div class="fin-sub">Plan po odjęciu wpłat za cały rok</div>
+   <div class="fin-pair"><span>{{ plan.tax|float|round(2) }}% od wpływów</span><b>{{ money(provision) }}</b></div>
+   <div class="fin-pair"><span>Wpłacono</span><b>{{ money(paid_total) }}</b></div>
+   <details><summary>Sprawdź zaliczki</summary>
+     <p>PIT {{ money(paid.income_tax) }}<br>ČSSZ {{ money(paid.cssz) }}<br>VZP {{ money(paid.vzp) }}</p>
+     {% if balance<0 %}<p>Wpłaty przewyższają plan o {{ money(-balance) }}.</p>{% endif %}
+     <p>To kwota do odłożenia według Twojej reguły. Rozliczenie roczne może się różnić. Wpłaty z ewidencji pomniejszają rezerwę tylko raz.</p>
+     <a href="{{ url_for('taxes_dashboard',year=year) }}">Podatki i składki ↗</a>
+   </details>
+  </section>
+  <section class="fin-card">
+   <h2>Miesięczne koszty</h2>
+   <div class="fin-amount">{{ money(monthly) }}</div>
+   <div class="fin-sub">Stałe wydatki z zaliczkami</div>
+   {% for name,n in plan.costs if n|float>0 %}{% if loop.index<=2 %}<div class="fin-pair"><span>{{ name }}</span><b>{{ money(n) }}</b></div>{% endif %}{% endfor %}
+   <button type="button" class="fin-link" data-show="budget">Zobacz wszystkie koszty →</button>
+  </section>
+ </div>
+ {% if not configured %}<p class="fin-note">Ustaw swój budżet miesięczny lub połącz Prop Ledger z planem początkowym. Wpisz dotychczasowe oszczędności w sekcji „Saldo i przelewy”.</p>{% endif %}
+ {% if warnings %}<details class="fin-note" {% if not rate and estimated %}open{% endif %}><summary>Sprawdź dane ({{ warnings|length }})</summary>{% for note in warnings %}<div>{{ note }}</div>{% endfor %}</details>{% endif %}
+ <section class="fin-card fin-main">
+  <div class="fin-between">
+   <div><h2>Podział wpływów</h2><div class="fin-sub">Payouty i opłacone faktury · {{ month }}</div></div>
+   <form method="get" class="fin-line"><input type="month" name="month" value="{{ month }}" min="2000-01" max="2099-12" required aria-label="Miesiąc"><button class="btn btn-small btn-light">Pokaż</button></form>
+  </div>
+  {% if rows %}
+   <div class="fin-totals">
+    <div>Otrzymano<b>{{ money(total.net) }}</b></div>
+    <div>Na podatki<b>{{ money(total.reserve) }}</b></div>
+    <div>Zwrot kosztów<b>{{ money(total.recovered) }}</b></div>
+    <div>Do odłożenia<b>{{ money(total.save) }}</b></div>
+    <div>Do dyspozycji<b>{{ money(total.free) }}</b></div>
+   </div>
+   {% if total.net > 0 and total.free>=0 %}
+    <div class="fin-bar" aria-hidden="true">{% for part in [total.reserve,total.recovered,total.save+total.done,total.free] %}<i style="flex:{{ part }}"></i>{% endfor %}</div>
+   {% endif %}
+   <div class="fin-between fin-sub"><span>Na poduszce z tego miesiąca <b>{{ money(total.done) }}</b> · stałe koszty poza rezerwą <b>{{ money(running) }}</b></span>
+    {% if configured %}<span>Po kosztach stałych <b class="{{ 'fin-good' if total.free>=running else 'fin-warn' }}">{{ money(total.free-running) }}</b></span>{% endif %}</div>
+   <div class="table-wrap">
+    <table><thead><tr><th>Źródło i data</th><th>Wpływ netto</th><th>Rezerwa</th><th>Zwrot kosztów</th><th>Poduszka</th><th>Do dyspozycji</th><th>Przelew</th></tr></thead>
+    <tbody>{% for r in rows %}
+     <tr><td><strong>{{ r.firm }}</strong><small>{{ r.day|date_pl }} · {{ 'faktura' if r.source=='invoice' else ('Ledger' if r.source=='ledger' else 'Prop firmy') }}</small>
+     {% if r.reported and r.reported!=month %}<small>Raport Ledgera · {{ r.reported }}</small>{% endif %}
+     {% if r.source=='ledger' %}{% if r.pair %}<small>W ewidencji #{{ r.pair.id }}</small>
+     {% elif r.conflict %}<small class="fin-warn">Sprawdź różnicę w ewidencji</small>
+     {% else %}<small><a href="{{ url_for('prop_payout_new',ledger=r.draft,year=year) }}">Przygotuj wpis ↗</a></small>{% endif %}{% endif %}</td>
+     <td data-label="Wpływ netto"><b>{{ r.net|money(r.currency) }}</b>{% if r.currency!='CZK' %}<small>{{ '≈ ' if r.estimated }}{{ money(r.czk.net) if r.rate else 'Brak kursu' }}</small>{% endif %}
+     {% if r.net!=r.gross %}<small>Brutto {{ r.gross|money(r.currency) }}</small>{% endif %}</td>
+     {% for k in ['reserve','recovered','saving','free'] %}
+     {% set val = r.suggestion if k=='saving' else r.available if k=='free' else r.czk[k] %}
+     <td data-label="{{ ['Rezerwa','Zwrot kosztów','Poduszka','Do dyspozycji'][loop.index0] }}">{% if r.rate %}{{ val|money }}{% else %}—{% endif %}
+       {% if r.currency!='CZK' %}<small>{{ ((val/r.rate) if r.rate and k in ('saving','free') and r.suggestion!=r.czk.saving else r[k])|money(r.currency) }}</small>{% endif %}
+     </td>
+     {% endfor %}
+     <td>{% if r.saved is not none %}<b class="fin-good">Odłożono ✓</b>{% elif r.suggestion>0 %}
+       <form method="post">{{ csrf('confirm') }}<input type="hidden" name="ref" value="{{ r.ref }}"><input type="hidden" name="value" value="{{ r.suggestion }}"><button title="Zapisz przelew wykonany w banku" class="btn btn-small btn-light">Potwierdź</button></form>
+     {% else %}—{% endif %}</td></tr>
+    {% endfor %}</tbody></table>
+   </div>
+   <p class="fin-sub">Kwoty główne w CZK. Kliknij „Potwierdź” po wykonaniu przelewu w banku. Zapisany przelew zwiększy saldo poduszki. Aplikacja sama nie przelewa pieniędzy.</p>
+  {% else %}
+   <div class="fin-empty"><strong>Brak wpływów w tym miesiącu</strong>
+    {% if months %}<p>Przejdź do miesiąca z wpływami</p>{% for m in months %}<a class="btn btn-light btn-small" href="?month={{ m }}">{{ m }}</a> {% endfor %}
+    {% else %}<p>Oznacz fakturę jako opłaconą lub połącz Prop Ledger.</p>{% endif %}
+   </div>
+  {% endif %}
+  <details><summary>Jak wyliczamy podział?</summary>
+    <p>Najpierw {{ plan.tax|float }}% kwoty należnej po splicie, przed opłatą operatora. Z otrzymanych USD zwracamy poniesione do tego dnia koszty wszystkich kont prop, każdy koszt tylko raz. Różnica przechodzi na kolejne payouty. Korekty zmniejszają pulę kosztów. Następnie proponujemy {{ plan.share|float }}% reszty na poduszkę do wysokości celu, w kolejności wpływów w wybranym miesiącu.</p>
+    <p>Dla opłaconych faktur korzystamy z przychodu w CZK bez VAT. Pomijamy faktury powiązane z payoutami. Stałe koszty służą do obliczenia celu. Pobieraj zaliczki z rezerwy, żeby nie odkładać na nie drugi raz.</p>
+  </details>
+ </section>
+ <section class="fin-card">
+  <div class="fin-between">
+   <div><h2>Prop Ledger</h2><div class="fin-sub">{% if sync %}Ostatnia zmiana · {{ sync.time }} · {{ sync.method }}{% else %}Dane z Faktur OSVČ. Połącz lokalny dashboard, aby uwzględnić koszty.{% endif %}</div></div>
+   <button class="btn btn-light btn-small" data-show="connection">{{ 'Zarządzaj połączeniem' if connected else 'Połącz lub importuj' }}</button>
+  </div>
+  {% if ledger is not none %}
+  <div class="fin-totals">
+    <div>Koszty · {{ month }}<b>{{ spent|money('USD') }}</b></div>
+    <div>Koszty do końca miesiąca<b>{{ costs_total|money('USD') }}</b></div>
+    <div>{{ 'Do odzyskania' if debt>=0 else 'Kredyt kosztowy' }}<b>{{ (debt|abs)|money('USD') }}</b></div>
+    <div>Otrzymane · cała kopia<b>{{ ledger.received|length }} wypłat</b></div>
+  </div>
+  <p class="fin-sub">Konto builder wykluczone w całości. Pominięto oczekujące wypłaty ({{ ledger.pending }}), wpisy do weryfikacji ({{ ledger.review }}) i nieznane koszty ({{ ledger.unknown }}). Miesiąc raportowania jest widoczny przy wypłacie, jeśli różni się od miesiąca wpływu.</p>
+  <details><summary>Historia kosztów · {{ expenses|length }} pozycji do {{ month }}</summary>
+   <div class="table-wrap"><table><thead><tr><th>Zakup</th><th>Firma</th><th>Rodzaj</th><th>Koszt</th></tr></thead><tbody>
+    {% for c in expenses %}<tr><td>{{ c.date or 'Brak daty' }}</td><td>{{ c.firm }}</td><td>{{ c.label }}</td><td>{{ c.amount|money('USD') }}</td></tr>{% endfor %}
+   </tbody></table></div>
+  </details>
+  <p>Źródłem wypłat USD jest Prop Ledger. Dopasowanie do „Prop firmy” odbywa się po firmie, dacie i kwocie netto, po jednym wpisie. Synchronizacja nie modyfikuje ewidencji podatkowej.</p>
+  {% if estimated %}<p class="fin-note">Wypłaty bez dopasowania w {{ year }} r. · {{ estimated }}. {% if rate %}Przeliczenie szacunkowe po {{ rate }} CZK/USD ({{ 'kurs z planu' if plan.rate|float else 'ostatni dostępny kurs z ewidencji' }}).{% endif %} Zweryfikuj dane w <a href="{{ url_for('prop_firms_dashboard',year=year) }}">Prop firmy ↗</a>.</p>{% endif %}
+  {% if unmatched %}
+  <details><summary>Sprawdź wypłaty z Faktur bez pary w Ledgerze ({{ unmatched|length }})</summary>
+   <p>Domyślnie pomijamy je w budżecie. Dodaj tylko niezależne wpływy. Przy różnicy kwoty tej samej wypłaty popraw zapis w źródle.</p>
+   {% for m in unmatched %}<form method="post" class="fin-pair">{{ csrf('include') }}<input type="hidden" name="id" value="{{ m.id }}"><input type="hidden" name="include" value="{{ 0 if m.included else 1 }}"><span>{{ m.firm_name }} · #{{ m.id }} · {{ m.received_date|date_pl }} · {{ m.net_amount|money('USD') }}</span><button class="btn btn-light btn-small">{{ 'Pomiń w budżecie' if m.included else 'Dodaj do budżetu' }}</button></form>{% endfor %}
+  </details>
+  {% endif %}
+  {% endif %}
+ </section>
+
+ <details id="budget" class="fin-card">
+  <summary>Plan i koszty miesięczne</summary>
+  <form method="post" id="fin-plan">{{ csrf('plan') }}
+   <p>Wpisz stałe miesięczne wydatki. Uwzględnij zaliczki na składki oraz wydatki niezbędne przy braku dochodów. Pomiń zakupy i resety z Ledgera. Zmiany przeliczają plan dla wszystkich miesięcy, zachowując potwierdzone wpłaty.</p>
+   <div class="fin-editor">
+    <div><h3>Stałe koszty w CZK</h3>
+     <p class="fin-sub">Zaznacz pozycje opłacane z rezerwy (np. ČSSZ i VZP). Wliczą się do celu poduszki, a kwoty do dyspozycji nie pomniejszą drugi raz.</p>
+     <div id="fin-costs">
+      {% for name,n in plan.costs %}<div class="fin-cost"><input type="checkbox" name="reserved" aria-label="Z rezerwy" value="{{ loop.index0 }}" {% if loop.index0 in plan.reserve_rows %}checked{% endif %}><input name="name" aria-label="Nazwa kosztu" required maxlength="70" value="{{ name }}"><input type="number" step="0.01" name="amount" min="0" max="1000000000" aria-label="Kwota w CZK" required value="{{ n }}"><button class="btn btn-small btn-light" type="button" aria-label="Usuń koszt">×</button></div>{% endfor %}
+     </div>
+     <button type="button" id="fin-add" class="fin-link">+ Dodaj koszt</button>
+    </div>
+    <div><h3>Reguły podziału</h3>
+     <div class="form-grid two">
+      {{ split_input('months','Liczba miesięcy',60,'1') }}
+      {{ split_input('floor','Minimalny cel w CZK',1000000000) }}
+      {{ split_input('tax','Rezerwa od brutto (%)',100) }}
+      {{ split_input('share','Poduszka z reszty (%)',100) }}
+      {{ split_input('rate','Kurs planu USD → CZK',1000,'0.000001') }}
+      <div class="fin-sub">0 = ostatni kurs USD w ewidencji danego roku. Kursy dopasowanych wypłat mają pierwszeństwo.</div>
+     </div>
+     <div class="fin-note" id="fin-preview" aria-live="polite"></div>
+    </div>
+   </div>
+   <button class="btn btn-primary">Zapisz plan</button>
+  </form>
+ </details>
+ <details class="fin-card" id="savings">
+  <summary>Saldo i przelewy · {{ money(savings) }}</summary>
+  <p>Wpisz początkowe oszczędności jako wpłatę własną. Jeśli obejmują starsze payouty, nie zatwierdzaj ich ponownie. Tutaj zapiszesz też dodatkowe wpłaty i wypłaty z poduszki.</p>
+  <form method="post" class="fin-line">{{ csrf() }}<input type="number" aria-label="Kwota operacji w CZK" name="value" min="0.01" step="0.01" placeholder="Kwota w CZK" required><button name="action" value="deposit" class="btn btn-primary">Dodaj wpłatę</button><button name="action" value="withdraw" class="btn btn-light">Zapisz wypłatę</button></form>
+  {% for h in history %}<div class="fin-pair"><span>{{ h.booked }} · {{ h.label }}</span><b>{{ money(h.amount) }}</b>
+  {% if loop.first %}<form method="post">{{ csrf('reverse') }}<input type="hidden" name="id" value="{{ h.id }}"><button class="btn btn-small btn-light">Cofnij ostatni wpis</button></form>{% endif %}</div>{% endfor %}
+ </details>
+ <details class="fin-card" id="connection">
+  <summary>Połączenie z Prop Ledgerem · {{ 'klucz aktywny' if connected else 'brak klucza' }}</summary>
+  <p>Wygeneruj klucz i wklej go w lokalnym Prop Ledgerze pod przyciskiem „Faktury”. Ledger prześle koszty i otrzymane payouty USD po zapisie oraz przy otwarciu strony. Po synchronizacji odśwież ten widok. Historia konta builder, wyniki dzienne i notatki pozostają poza importem.</p>
+  <div class="fin-line">
+   <form method="post" {% if connected %}data-ask="Nowy klucz zastąpi obecny. Kontynuować?"{% endif %}>{{ csrf('token') }}<button class="btn btn-primary">{{ 'Zmień klucz' if connected else 'Wygeneruj klucz' }}</button></form>
+   {% if connected %}<form method="post" data-ask="Wyłączyć automatyczne aktualizacje? Zapisane dane pozostaną w budżecie.">{{ csrf('revoke') }}<button class="btn btn-light">Unieważnij klucz</button></form>{% endif %}
+  </div>
+  <hr>
+  <h3>Jednorazowy import kopii JSON</h3>
+  <p>Wybierz plik z „Export backup”. Po sprawdzeniu zobaczysz liczbę pozycji. Import zastąpi dane Ledgera w budżecie. Aktywna synchronizacja może później przywrócić dane z lokalnej aplikacji.</p>
+  <form method="post" class="fin-line" id="fin-upload" data-ask="Zastąpić widok Ledgera wybraną kopią?">{{ csrf('import') }}
+   <input type="file" id="fin-file" accept=".json,application/json" aria-label="Kopia Prop Ledgera">
+   <input type="hidden" name="snapshot"><span id="fin-file-info" role="status"></span>
+   <button class="btn btn-light" disabled>Importuj kopię</button>
+  </form>
+  {% if previous %}<form method="post" data-ask="Przywrócić poprzednie dane Ledgera i wyłączyć klucz synchronizacji?">{{ csrf('undo') }}<button class="fin-link">Przywróć poprzednią kopię i wyłącz synchronizację</button></form>{% endif %}
+ </details>
+</div>
+<script>
+(()=>{
+// Shared by the local dashboard and the backup picker. Filter before any network request.
+function financeExtract(snapshot) {
+  function check(condition) {
+    if (!condition) throw new Error('Niepoprawna kopia. Użyj Export backup z aktualnego Prop Ledgera (USD).');
+  }
+  check(snapshot && Number(snapshot.schemaVersion) === 2 && [undefined,1].includes(snapshot.version));
+  const {accounts, payouts} = snapshot;
+  const text = x => String(x ?? '').normalize('NFKC').trim();
+  const builder = x => /(^|[^\p{L}\p{N}])builder($|[^\p{L}\p{N}])/iu.test(text(x)) ||
+      text(x).toLowerCase().replace(/[^\p{L}\p{N}]/gu,'') === 'builder';
+  for (const list of [accounts,payouts]) {
+    check(Array.isArray(list) && list.every(r => r && typeof r.id==='string' && r.id.trim()) &&
+      new Set(list.map(r=>r.id)).size===list.length);
+  }
+  const byId = new Map(accounts.map(a=>[a.id,a]));
+  const blocked = new Set(accounts.filter(a=>[a.id,a.name,a.firm,a.source].some(builder)).map(a=>a.id));
+  // A reset or a statement item can have a different name from its original account.
+  const links = new Map();
+  function link(x,y) {
+    if (!links.has(x)) links.set(x,[]);
+    links.get(x).push(y);
+  }
+  for (const a of accounts) for(const key of [a.previousAccount,a.expenseAccountId]) {
+    if(key) {link(a.id,key);link(key,a.id);if(builder(key))blocked.add(key);}
+  }
+  for(const key of blocked) for(const next of links.get(key)||[]) blocked.add(next);
+  const costs=[], received=[];
+  let review=0, pending=0, unknown=0;
+  for(const a of accounts) {
+    if(blocked.has(a.id) || a.costInPdfLedger) continue;
+    if(a.expenseStatus==='review') {review++;continue;}
+    if(a.costKnown===false || a.cost==null || a.cost==='') {unknown++;continue;}
+    check(!a.currency || a.currency==='USD');
+    if(Number(a.cost)===0) continue;
+    costs.push({id:a.id,firm:text(a.firm)||'Inne',label:text(a.cycleType)||'Konto',
+      date:a.purchaseDate||a.purchaseMonth||'',amount:a.cost});
+  }
+  for(const p of payouts) {
+    const a=byId.get(p.accountId);
+    if(blocked.has(p.accountId) || [p.id,p.accountId,p.source,p.firm,p.accountName].some(builder)) continue;
+    if(p.status==='pending'){pending++;continue;}
+    check((!p.accountId || a) && (!p.currency || p.currency==='USD') && (!p.status || p.status==='received'));
+    const firm=text(a?.firm)||text(p.firm)||text(p.source);
+    // Legacy unnamed portfolio withdrawals belonged to the excluded account.
+    if(!firm || /^(portfolio\s*\/\s*combined|unassigned)$/i.test(firm)){review++;continue;}
+    received.push({id:p.id,firm,date:p.date||'',month:p.reportingMonth||'',amount:p.amount,
+      gross:p.grossAmount??(Number(p.amount)+Number(p.fee||0)),fee:p.fee||0});
+  }
+  return {version:1,currency:'USD',costs,received,review,pending,unknown};
+}
+
+const el=id=>document.getElementById(id);
+document.querySelectorAll('.fin [data-show]').forEach(b=>b.onclick=()=>{
+  const section=el(b.dataset.show);
+  section.open=true;
+  section.scrollIntoView({block:'start'});
+});
+document.querySelectorAll('.fin form[data-ask]').forEach(f=>f.onsubmit=()=>confirm(f.dataset.ask));
+const plan=el('fin-plan');
+function preview(){
+  plan.querySelectorAll('[name=reserved]').forEach((box,i)=>box.value=i);
+  const monthly=[...plan.querySelectorAll('[name=amount]')].reduce((s,x)=>s+Number(x.value),0);
+  const target=Math.max(monthly*Number(plan.elements.months.value),Number(plan.elements.floor.value));
+  const czk=n=>n.toLocaleString('pl-PL',{maximumFractionDigits:2})+' CZK';
+  el('fin-preview').textContent='Miesięcznie '+czk(monthly)+' · cel '+czk(target);
+}
+el('fin-add').onclick=()=>{
+  el('fin-costs').insertAdjacentHTML('beforeend','<div class="fin-cost"><input name="name" aria-label="Nazwa kosztu" required maxlength="70" placeholder="Nazwa kosztu"><input type="number" name="amount" step="0.01" min="0" max="1000000000" aria-label="Kwota w CZK" required placeholder="CZK"><button class="btn btn-small btn-light" type="button" aria-label="Usuń koszt">×</button></div>');
+  const cost=el('fin-costs').lastElementChild;
+  cost.insertAdjacentHTML('afterbegin','<input type="checkbox" name="reserved" aria-label="Z rezerwy">');
+  cost.querySelector('[name=name]').focus();
+  preview();
+};
+el('fin-costs').onclick=e=>{if(e.target.tagName==='BUTTON'){e.target.parentElement.remove();preview();}};
+plan.oninput=preview;
+preview();
+if(el('copy-key'))el('copy-key').onclick=async()=>{
+  el('fin-key').select();
+  try{await navigator.clipboard.writeText(el('fin-key').value);el('copy-key').textContent='Skopiowano';}
+  catch{el('copy-key').textContent='Użyj Ctrl+C';}
+};
+el('fin-file').onchange=async e=>{
+  const file=e.target.files[0], form=el('fin-upload'), button=form.querySelector('button');
+  form.elements.snapshot.value='';
+  el('fin-file-info').textContent='';
+  button.disabled=true;
+  if(!file)return;
+  try {
+    if(file.size>12000000)throw new Error('Zbyt duży plik.');
+    const data=financeExtract(JSON.parse(await file.text()));
+    if(file!==e.target.files[0])return;
+    form.elements.snapshot.value=JSON.stringify(data);
+    button.disabled=false;
+    el('fin-file-info').textContent='Koszty '+data.costs.length+' · wypłaty '+data.received.length;
+  }catch{el('fin-file-info').textContent='Sprawdź plik. Wybierz aktualny eksport USD do 12 MB.';}
+};
+})();
+</script>
+{% endblock %}
+
+"""
+EMBEDDED_CSS += r"""
+.fin{font-size:14px;line-height:1.55;font-variant-numeric:tabular-nums;color:#202b39;--ink:#172e38;--dim:#536372}
+.fin h1,.fin h2{margin-bottom:3px}.fin h2{font-size:16px;letter-spacing:-.25px}.fin h3{font-size:15px;margin-bottom:12px}
+.fin-card{background:white;border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:0 3px 11px #1b253009;margin-bottom:16px;min-width:0;scroll-margin-top:100px}
+.fin-line,.fin-between,.fin-pair{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.fin-between,.fin-pair{justify-content:space-between}.fin-pair{border-top:1px solid #ecedf0;margin-top:12px;padding-top:10px;overflow-wrap:anywhere}
+.fin .fin-line input{width:auto;max-width:100%}.fin .fin-key input{flex:1;min-width:220px}
+.fin-grid{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:16px}.fin-amount{font-weight:750;font-size:clamp(21px,2.1vw,30px);letter-spacing:-.85px;margin:12px 0 0;overflow-wrap:anywhere}
+.fin-hero{background:linear-gradient(115deg,#62162d,#8c2443);color:#fff;border:0}
+.fin-hero .fin-amount{font-size:clamp(25px,2.4vw,36px)}.fin-hero .btn{background:#ffffff18;color:white;border:1px solid #ffffff55;margin-top:20px}
+.fin-tag{padding:3px 9px;border-radius:20px;background:#ffffff20;font-size:12px}
+.fin progress{display:block;width:100%;margin:16px 0 8px;appearance:none;border:0;height:9px;background:#ffffff38;border-radius:20px;overflow:hidden}
+.fin progress::-webkit-progress-bar{background:transparent}.fin progress::-webkit-progress-value{background:#ffdfbe;border-radius:10px}.fin progress::-moz-progress-bar{background:#ffdfbe}
+.fin-sub,.fin small{color:var(--dim);font-size:13px}.fin small{display:block;font-size:12px;margin:3px 0}
+.fin-link,.fin summary{border:0;background:none;color:var(--primary);cursor:pointer;font-size:14px;font-weight:650;padding:0}
+.fin-link,.fin-card>details{margin-top:14px}.fin>details>summary{font-size:16px;color:var(--ink)}.fin details[open]>summary{margin-bottom:12px}
+.fin p{max-width:95ch;margin:12px 0}.fin-note{background:#fff6e2;color:#784400;border-radius:10px;padding:12px 16px;margin-bottom:16px}.fin p.fin-note{max-width:100%}
+.fin-good{color:#087254}.fin .fin-warn{color:#985800}.fin-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#a2aab5;margin-right:8px}.fin-dot.on{background:#138264}
+.fin-editor{display:grid;grid-template-columns:1fr 1fr;gap:30px;margin:18px 0}.fin-cost{display:grid;grid-template-columns:1.5fr 1fr auto;gap:8px;margin:6px 0}
+.fin input{font:inherit;border:1px solid #c8d0d9;background:#fff;border-radius:8px;padding:9px;min-width:0;width:100%;color:inherit}
+.fin .fin-cost{grid-template-columns:20px 1.5fr 1fr auto;align-items:center}.fin .fin-cost input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:var(--primary)}
+.fin-totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:16px;margin:22px 0 12px;color:var(--dim);font-size:13px}
+.fin-totals b{display:block;font-size:18px;color:var(--ink);letter-spacing:-.4px;overflow-wrap:anywhere}
+.fin-bar{display:flex;gap:2px;height:8px;overflow:hidden;border-radius:8px;margin:0 0 12px}
+.fin-bar i:nth-child(1),.fin-main .fin-totals>div:nth-child(2):before{background:#902345}
+.fin-bar i:nth-child(2),.fin-main .fin-totals>div:nth-child(3):before{background:#d49438}
+.fin-bar i:nth-child(3),.fin-main .fin-totals>div:nth-child(4):before{background:#5679af}
+.fin-bar i:nth-child(4),.fin-main .fin-totals>div:nth-child(5):before{background:#107765}
+.fin-main .fin-totals>div:not(:first-child):before{content:"";display:inline-block;border-radius:10px;width:8px;height:8px;margin-right:6px}
+.fin table{min-width:620px;width:100%}.fin td,.fin th{text-align:right;padding:13px 10px;white-space:nowrap;font-size:13px}.fin td:first-child,.fin th:first-child{text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:140px}
+.fin th{text-transform:none;letter-spacing:0;font-size:12px}.fin .table-wrap{overflow:auto;margin-top:16px;max-height:520px}
+.fin-empty{padding:34px 12px;text-align:center;background:#f7f8fa;border-radius:10px;margin-top:20px}.fin-empty p{margin:10px auto}.fin hr{border:0;border-top:1px solid var(--line);margin:20px 0}
+@media(min-width:901px){.topbar-inner{gap:14px}.nav{gap:2px;flex-wrap:wrap}.nav a{font-size:14px;padding:8px}}
+@media(max-width:980px){.fin-grid,.fin-editor{grid-template-columns:1fr}.fin-grid{gap:0}.fin-card{padding:17px}.fin .fin-line{gap:7px}.fin-totals{grid-template-columns:1fr 1fr;gap:12px}.fin-totals b{font-size:16px}}
+@media(max-width:560px){.fin .page-header .btn{font-size:13px;padding:9px 10px}.fin .fin-card{padding:14px}.fin .fin-main .table-wrap{max-height:none}.fin .fin-main table{min-width:0;display:block}.fin .fin-main thead{display:none}.fin .fin-main tbody,.fin .fin-main tr{display:block}.fin .fin-main tr{border-top:1px solid #dfe3e8;padding:10px 0}.fin .fin-main td{white-space:normal;display:block;min-width:0;padding:4px 0;border:none;text-align:right}.fin .fin-main td:first-child{text-align:left;background:#f7f8fa;padding:10px;border-radius:8px}.fin .fin-main td[data-label]:before{content:attr(data-label);float:left;color:var(--dim)}}
+
+
+"""
+
 # V8: wykonuj automatyczny backup dopiero po zdefiniowaniu wszystkich funkcji.
 with app.app_context():
     daily_hours_backup_before_migration()
@@ -7706,6 +8539,7 @@ with app.app_context():
     init_v83_module()
     init_timesheets_module()
     init_daily_hours_module()
+    init_finance_module()
     ensure_daily_backup()
     if REMOTE_DB_ENABLED and not upload_remote_database():
         raise RuntimeError("Nie udało się zapisać aktualizacji bazy w Supabase. Start zatrzymany; kopia lokalna zachowana.")
@@ -7930,6 +8764,40 @@ def run_v84_self_tests() -> list[str]:
     return results
 
 
+def run_finance_tests():
+    assert '--self-test' in sys.argv
+    sample = dict(version=1, currency='USD', costs=[
+        dict(id='expense', date='2026-03', firm='Example', amount=30),
+        dict(id='hidden', date='2026-03', firm=' Builder ', amount=40)],
+        received=[dict(id='income', date='2026-04-04', firm='Example', amount=100),
+                  dict(id='blocked', date='2026-04-04', firm='BUILDER', amount=100)])
+    clean = fin_normalize(sample)
+    assert len(clean['received']) == len(clean['costs']) == 1
+    assert clean['received'][0]['id']=='income' and clean['costs'][0]['id']=='expense'
+    items = [dict(day='2026-04-04', ref=str(i), source='ledger', gross=Decimal(100),
+                  net=Decimal(100), currency='USD', rate=Decimal(20)) for i in range(2)]
+    assert fin_split(items, clean['costs'], Decimal(16), Decimal(50)) == 0
+    assert (items[0]['reserve'],items[0]['recovered'],items[0]['saving'],items[0]['free'])==(16,30,27,27)
+    assert items[1]['recovered']==0 and items[1]['czk']['free']==840
+    with app.test_client() as client:
+        assert client.get('/finanse?month=2026-04').status_code==200
+        assert client.post('/finanse',data={'action':'token'}).status_code==400
+        assert client.post('/finanse/ledger',headers={'Origin':'null'}).status_code==401
+        with client.session_transaction() as state:
+            csrf=state['_ts_csrf']
+        reply=client.post('/finanse',data={'action':'token','_ts_csrf':csrf})
+        key=re.search(r'value="(pl_[A-Za-z0-9_-]{43})"',reply.text).group(1)
+        headers={'Origin':'null','Authorization':'Bearer '+key}
+        for _ in range(2):
+            assert client.post('/finanse/ledger',headers=headers,json={'ledger':sample}).status_code==204
+        with app.app_context():
+            assert fin_get('ledger')==clean and fin_get('previous') is None
+        client.post('/finanse',data={'action':'revoke','_ts_csrf':csrf})
+        assert client.post('/finanse/ledger',headers=headers,json={'ledger':sample}).status_code==401
+    return ['OK: finanse, filtr kont, podział wpływów, zabezpieczenie i ponowienie synchronizacji']
+
+
+
 def run_v85_self_tests() -> list[str]:
     results = run_v84_self_tests()
     test_year = 2098
@@ -8007,7 +8875,7 @@ def run_v85_self_tests() -> list[str]:
 
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
-        for result in run_v85_self_tests():
+        for result in run_v85_self_tests() + run_finance_tests():
             print(result)
         raise SystemExit(0)
     if MIGRATED_FROM:
