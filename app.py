@@ -8065,14 +8065,22 @@ def fin_summary(month):
     current = view if view['year'] == today.year else fin_period(today.isoformat()[:7], today)
     account = fin_account()
     cash = Decimal(account['amount']) if account else Decimal('0.00')
-    allocation = fin_allocate(cash, current['balance'], current['running'], current['target'])
+    # Same read-only calculation as the tax dashboard, including employment withholding.
+    tax = compute_tax_snapshot(today.year, persist_settings=False)
+    liabilities = {'income_tax': tax['annual_tax_after_credit'], 'cssz': tax['cssz'], 'vzp': tax['vzp']}
+    tax_rows = [
+        dict(key=key, title=title, annual=liabilities[key],
+             paid=tax['income_tax_paid_total'] if key=='income_tax' else tax['paid'][key],
+             remaining=tax['remaining'][key], overpayment=tax['overpayments'][key])
+        for key,title in (('income_tax','Podatek dochodowy (PIT)'), ('cssz','ČSSZ'), ('vzp','VZP'))
+    ]
+    allocation = fin_allocate(cash, tax['remaining_total'], current['running'], current['target'])
     plan = current['plan']
     items = [(name, Decimal(value), i in plan['reserve_rows'])
              for i, (name, value) in enumerate(plan['costs'])]
     view.update(account=account, cash=cash, allocation=allocation, items=items,
                 as_of=today.isoformat(), current_year=today.year,
-                paid=current['paid'], paid_total=current['paid_total'],
-                provision=current['provision'], balance=current['balance'],
+                tax_rows=tax_rows, tax_snapshot=tax,
                 partial=current['partial'], approximate=current['approximate'])
     return view
 
@@ -8091,7 +8099,6 @@ def fin_period(month, today):
     monthly = sum((Decimal(x[1]) for x in plan['costs']), Decimal(0))
     running = sum((Decimal(x[1]) for i,x in enumerate(plan['costs']) if i not in plan['reserve_rows']), Decimal(0))
     target = max(Decimal(plan['floor']), monthly*plan['months'])
-    db = get_db()
     ledger = fin_get('ledger')
     rows, unmatched, missing, warnings, rate = fin_payouts(
         ledger, year, fin_get('manual', []), Decimal(plan['rate']))
@@ -8108,7 +8115,7 @@ def fin_period(month, today):
                      Decimal(plan['tax']))
     annual = [r for r in rows if r['day'].startswith(str(year))]
     later = [r for r in annual if r['day'][:7] > month]
-    # The annual reserve includes the whole year, irrespective of the displayed month.
+    # The percentage is for the receipt history only; annual reserve comes from the tax dashboard.
     fin_split(later, [], Decimal(plan['tax']))
     if any(not r['rate'] for r in annual):
         warnings.append('Brak kursu USD. Wpisz kurs w planie. Sumy w CZK nie obejmują wpływów bez kursu.')
@@ -8123,23 +8130,17 @@ def fin_period(month, today):
             r['conflict'] = any(m['received_date']==r['day'] and fin_key(m['firm_name'])==fin_key(r['firm']) for m in unmatched)
     total = {k:sum((r['czk'][k] for r in current), Decimal(0)) for k in ('net','reserve','recovered')}
     total['rest'] = total['net'] - total['reserve'] - total['recovered']
-    booked = db.execute("SELECT payment_type,amount FROM tax_payments WHERE payment_date BETWEEN ? AND ?",
-                        (str(year)+'-01-01',today.isoformat())).fetchall()
-    paid = {k:sum((parse_decimal(r['amount']) for r in booked if r['payment_type']==k),Decimal(0))
-            for k in ('income_tax','vzp','cssz')}
     received = [r for r in annual if r['day'] <= today.isoformat()]
-    provision = sum((r['czk']['reserve'] for r in received),Decimal(0))
-    balance = provision - sum(paid.values())
     spent = [r for r in costs if r['date'].startswith(month)]
     return dict(plan=plan, configured=configured, month=month, year=year, monthly=monthly, target=target, running=running,
                 partial=bool(missing) or any(not r['rate'] for r in received),
-                approximate=sum(1 for r in received if r['estimated']), provision=provision, paid=paid, balance=balance,
+                approximate=sum(1 for r in received if r['estimated']),
                 ledger=ledger, sync=fin_get('sync'), connected=bool(fin_get('token')), rate=rate,
                 previous=bool(fin_get('previous')), rows=current[::-1], total=total, warnings=warnings,
                 unmatched=unmatched, estimated=sum(1 for r in annual if r['estimated']),
                 expenses=costs[::-1], spent=sum((Decimal(r['amount']) for r in spent),Decimal(0)),
                 costs_total=sum((Decimal(r['amount']) for r in costs),Decimal(0)), debt=debt,
-                paid_total=sum(paid.values()), months=sorted({r['day'][:7] for r in annual},reverse=True),
+                months=sorted({r['day'][:7] for r in annual},reverse=True),
                 token=None)
 
 
@@ -8275,16 +8276,35 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
     <span>Łącznie brakuje <b id="cash-gap">{{ money(a.shortage) }}</b></span>
    </div>
    <p class="fin-sub">Wpisz łączne saldo w CZK wraz z pieniędzmi na poduszkę i podatki. Po wpływie lub wydatku zastąp je nową kwotą. Aplikacja nie wykonuje przelewów.</p>
-   {% if partial %}<p class="fin-note">Brak daty lub kursu dla części wypłat. Rezerwa może być zaniżona. Sprawdź dane w historii wpływów.</p>{% endif %}
-   <div class="cash-details">
-    <details><summary>Jak wyliczamy rezerwę?</summary>
-     <p>Od początku {{ current_year }} r. do {{ as_of|date_pl }} bierzemy {{ plan.tax|float|round(2) }}% opłaconych faktur bez VAT i wypłat po podziale z firmą prop, przed opłatami operatora. Odejmujemy zarejestrowane wpłaty tylko raz.</p>
-     <div class="fin-pair"><span>Plan przed wpłatami</span><b>{{ money(provision) }}</b></div>
-     {% for k,title in [('income_tax','PIT'),('cssz','ČSSZ'),('vzp','VZP')] %}<div class="fin-pair"><span>Wpłaty {{ title }}</span><b>{{ money(paid[k]) }}</b></div>{% endfor %}
-     <div class="fin-pair"><strong>Pozostaje do zabezpieczenia</strong><b>{{ money(a.parts.tax.goal) }}</b></div>
-     <p>To plan na bieżący rok. Nie obejmuje zaległości z wcześniejszych lat. {% if approximate %}Liczba wypłat z szacowanym kursem waluty wynosi {{ approximate }}.{% endif %}</p>
-     <a href="{{ url_for('taxes_dashboard',year=current_year) }}">Podatki i składki ↗</a>
+   <section class="tax-reserve-breakdown" id="tax-reserve-breakdown" aria-label="Rezerwa według zobowiązań">
+    <div class="cash-caption"><h2>Rezerwa podatkowa · {{ current_year }}</h2><a href="{{ url_for('taxes_dashboard',year=current_year) }}">Podatki i składki ↗</a></div>
+    <p class="fin-sub">Prognoza roczna z kalkulatora podatków, pomniejszona o zapisane zaliczki i podatek potrącony przez pracodawcę.</p>
+    <div class="cash-row cash-labels" aria-hidden="true"><span>Zobowiązanie</span><span>Należność roczna</span><span>Zapłacono</span><span>Odłóż</span></div>
+    {% for row in tax_rows %}
+    <div class="cash-row" data-tax="{{ row.key }}">
+     <div><strong>{{ row.title }}</strong>{% if row.key=='income_tax' and tax_snapshot.employment_tax_withheld %}<small>W tym z wynagrodzenia {{ money(tax_snapshot.employment_tax_withheld) }}</small>{% endif %}{% if row.overpayment %}<small>Nadpłata {{ money(row.overpayment) }}</small>{% endif %}</div>
+     <div><small>Należność roczna</small><span class="tax-annual">{{ money(row.annual) }}</span></div>
+     <div><small>Zapłacono</small><span class="tax-paid">{{ money(row.paid) }}</span></div>
+     <div class="cash-funded"><small>Odłóż</small><span class="tax-remaining">{{ money(row.remaining) }}</span></div>
+    </div>
+    {% endfor %}
+    <div class="cash-row" data-tax="total"><div><strong>Razem</strong></div>
+     <div><small>Należność roczna</small>{{ money(tax_snapshot.total_obligation) }}</div>
+     <div><small>Zapłacono</small>{{ money(tax_snapshot.total_paid) }}</div>
+     <div class="cash-funded"><small>Odłóż</small><span class="tax-remaining">{{ money(a.parts.tax.goal) }}</span></div>
+    </div>
+    {% if partial or approximate %}
+    <p class="fin-note">Sprawdź kompletność ewidencji podatkowej. {% if approximate %}Wypłaty z Ledgera bez dokładnego dopasowania do Prop firmy: {{ approximate }}. Mogą już występować w ewidencji pod inną kwotą lub datą. {% endif %}{% if partial %}Część wypłat ma brak daty lub kursu. {% endif %}Prognoza korzysta tylko z ewidencji podatkowej. <a href="{{ url_for('prop_firms_dashboard',year=current_year) }}">Sprawdź wypłaty ↗</a></p>
+    {% endif %}
+    {% if tax_snapshot.warnings or tax_snapshot.assumptions %}
+    <details {% if tax_snapshot.warnings %}open{% endif %}><summary>Uwagi do prognozy ({{ tax_snapshot.warnings|length + tax_snapshot.assumptions|length }})</summary>
+     {% for warning in tax_snapshot.warnings %}<p class="fin-note">{{ warning }}</p>{% endfor %}
+     {% for note in tax_snapshot.assumptions %}<p class="fin-sub">{{ note }}</p>{% endfor %}
     </details>
+    {% endif %}
+    <p class="fin-sub">Kwoty do odłożenia są liczone osobno. Nadpłata jednego zobowiązania nie zmniejsza innych dopłat. Prognoza obejmuje wyłącznie bieżący rok i zależy od kompletności zapisów.</p>
+   </section>
+   <div class="cash-details">
     <details><summary>Na co idą bieżące wydatki?</summary>
      {% for name,n,reserved in items if n>0 %}<div class="fin-pair"><span>{{ name }}{% if reserved %}<small>Opłacane z rezerwy</small>{% endif %}</span><b>{{ money(n) }}</b></div>{% endfor %}
      <div class="fin-pair"><span>Pełny miesiąc</span><b>{{ money(monthly) }}</b></div>
@@ -8306,13 +8326,13 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
   {% if rows %}
    <div class="fin-totals">
     <div>Otrzymano<b>{{ money(total.net) }}</b></div>
-    <div>Na podatki<b>{{ money(total.reserve) }}</b></div>
+    <div>Szacunek na podatki ({{ plan.tax|float|round(2) }}%)<b>{{ money(total.reserve) }}</b></div>
     <div>Zwrot kosztów<b>{{ money(total.recovered) }}</b></div>
     <div>Po rezerwie i kosztach<b>{{ money(total.rest) }}</b></div>
    </div>
    <p class="fin-sub">To zestawienie wpływów za wybrany miesiąc. Wpływy są już w saldzie, jeżeli bank je zaksięgował. Nie dodajemy ich ponownie.</p>
    <div class="table-wrap">
-    <table><thead><tr><th>Źródło i data</th><th>Wpływ netto</th><th>Rezerwa</th><th>Zwrot kosztów</th><th>Po odliczeniach</th></tr></thead>
+    <table><thead><tr><th>Źródło i data</th><th>Wpływ netto</th><th>Szacunek na podatki</th><th>Zwrot kosztów</th><th>Po odliczeniach</th></tr></thead>
     <tbody>{% for r in rows %}
      <tr><td><strong>{{ r.firm }}</strong><small>{{ r.day|date_pl }} · {{ 'faktura' if r.source=='invoice' else ('Ledger' if r.source=='ledger' else 'Prop firmy') }}</small>
      {% if r.reported and r.reported!=month %}<small>Raport Ledgera · {{ r.reported }}</small>{% endif %}
@@ -8321,7 +8341,7 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
      {% else %}<small><a href="{{ url_for('prop_payout_new',ledger=r.draft,year=year) }}">Przygotuj wpis ↗</a></small>{% endif %}{% endif %}</td>
      <td data-label="Wpływ netto"><b>{{ r.net|money(r.currency) }}</b>{% if r.currency!='CZK' %}<small>{{ '≈ ' if r.estimated }}{{ money(r.czk.net) if r.rate else 'Brak kursu' }}</small>{% endif %}
      {% if r.net!=r.gross %}<small>Brutto {{ r.gross|money(r.currency) }}</small>{% endif %}</td>
-     {% for k,label in [('reserve','Rezerwa'),('recovered','Zwrot kosztów'),('rest','Po odliczeniach')] %}
+     {% for k,label in [('reserve','Szacunek na podatki'),('recovered','Zwrot kosztów'),('rest','Po odliczeniach')] %}
      <td data-label="{{ label }}">{% if r.rate %}{{ r.czk[k]|money }}{% else %}—{% endif %}
        {% if r.currency!='CZK' %}<small>{{ r[k]|money(r.currency) }}</small>{% endif %}
      </td>
@@ -8335,7 +8355,7 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
    </div>
   {% endif %}
   <details><summary>Jak czytać historię?</summary>
-    <p>Rezerwę liczymy od kwoty po podziale z firmą prop, przed opłatami operatora. Dla opłaconych faktur bierzemy przychód bez VAT i pomijamy faktury powiązane z payoutami.</p>
+    <p>Szacunek na pojedynczy wpływ to {{ plan.tax|float|round(2) }}% kwoty po podziale z firmą prop, przed opłatami operatora. Dla opłaconych faktur bierzemy przychód bez VAT i pomijamy faktury powiązane z payoutami. Ten wskaźnik służy planowaniu wpływów. Rezerwa na górze pochodzi z rocznego kalkulatora Podatki i składki.</p>
     <p>Koszty z Ledgera przypisujemy do kolejnych wypłat w USD po odjęciu rezerwy. Zwrot kosztów pokazuje, ile odzyskałeś z wcześniejszych zakupów. Nie odejmujemy tych zakupów ponownie od salda rachunku.</p>
   </details>
  </section>
@@ -8384,9 +8404,9 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
      <div class="form-grid two">
       {{ split_input('months','Miesiące poduszki',60,'1') }}
       {{ split_input('floor','Minimalny cel w CZK',1000000000) }}
-      {{ split_input('tax','Rezerwa od brutto (%)',100) }}
+      {{ split_input('tax','Szacunek podatków od wpływu (%)',100) }}
       {{ split_input('rate','Kurs planu USD → CZK',1000,'0.000001') }}
-      <div class="fin-sub">0 = ostatni kurs USD w ewidencji danego roku. Kursy dopasowanych wypłat mają pierwszeństwo.</div>
+      <div class="fin-sub">Procent dotyczy tylko historii wpływów. Roczna rezerwa aktualizuje się z modułu Podatki i składki. Kurs 0 = ostatni kurs USD w ewidencji danego roku.</div>
      </div>
      <div class="fin-note" id="fin-preview" aria-live="polite"></div>
     </div>
@@ -8603,6 +8623,13 @@ EMBEDDED_CSS += r"""
 @media(max-width:730px){.wallet-head,.cash-details{grid-template-columns:1fr;gap:14px}.cash-spend{border-left:0;border-top:1px solid #ffffff47;padding:12px 0 0}.cash-spend strong{margin:0}.cash-spend div{margin-top:3px}.wallet .btn-primary{min-height:44px;padding:9px 12px}.cash-row{grid-template-columns:repeat(3,minmax(0,1fr));text-align:left;gap:7px}.cash-row>div:first-child{grid-column:1/-1}.cash-labels{display:none}.cash-row>div:not(:first-child) small{display:block;font-size:11px;letter-spacing:0;font-weight:500}.cash-row>div:not(:first-child){font-size:13px}.cash-row>div:last-child{text-align:right}.cash-row .cash-funded{text-align:center}.cash-caption{gap:4px}.cash-body,.wallet-head{padding:15px}.cash-summary{gap:5px}.cash-summary b{margin-left:0}.cash-details{font-size:13px}}
 @media(max-width:420px){.cash-edit{flex-direction:column;align-items:stretch;gap:8px}.fin #cash{font-size:19px}.cash-row>div:not(:first-child){font-size:12px}.cash-body{padding:12px}}
 .cash-summary b{display:inline-block;white-space:nowrap}
+.tax-reserve-breakdown{border-top:1px solid var(--line);margin-top:16px;padding-top:16px}
+.tax-reserve-breakdown .cash-row>div:first-child small{margin-left:0}
+.tax-reserve-breakdown .cash-row .cash-funded{text-align:right}
+.tax-reserve-breakdown .cash-row:last-of-type{border-bottom:none}
+.tax-reserve-breakdown .fin-note{margin:12px 0}
+@media(max-width:730px){.tax-reserve-breakdown .cash-row .cash-funded{text-align:right}.tax-reserve-breakdown .cash-row>div:nth-child(3){text-align:center}}
+
 
 """
 
@@ -8868,6 +8895,14 @@ def run_finance_tests():
     assert fin_account_amount('10 100,02')==Decimal('10100.02')
     with app.test_client() as client:
         assert client.get('/finanse?month=2026-04').status_code==200
+        with app.app_context():
+            year = fx_today().year
+            expected = compute_tax_snapshot(year, persist_settings=False)
+            for month in (f'{year}-01',f'{year}-12',f'{year-1}-12'):
+                f = fin_summary(month)
+                assert f['allocation']['parts']['tax']['goal']==expected['remaining_total']
+                assert {r['key']:r['remaining'] for r in f['tax_rows']}==expected['remaining']
+                assert f['tax_rows'][0]['paid']==expected['income_tax_paid_total']
         assert client.post('/finanse',data={'action':'token'}).status_code==400
         assert client.post('/finanse/ledger',headers={'Origin':'null'}).status_code==401
         with client.session_transaction() as state:
