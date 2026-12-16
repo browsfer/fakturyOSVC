@@ -7916,6 +7916,36 @@ def fin_date(value, allow_month=True):
     return value
 
 
+def fin_expense_groups(plan):
+    groups = plan.get('groups')
+    if groups is not None:
+        return groups
+    return [
+        'rent' if fin_key(name) in ('mieszkanie','czynsz','wynajem') else
+        'weekly' if fin_key(name) in ('jedzenieizakupy','jedzenie','zakupy','transport') else 'bills'
+        for name, _ in plan['costs']
+    ]
+
+
+def fin_pocket_goals(plan, tax):
+    goals = dict(rent=Decimal('0'), bills=Decimal('0'), weekly=Decimal('0'))
+    # Known monthly advances may also be included in the current-year forecast.
+    # Fund them under bills and remove only the overlap from the tax bucket.
+    liabilities = tax['remaining'].copy()
+    overlap = Decimal('0')
+    for i, ((name, value), group) in enumerate(zip(plan['costs'], fin_expense_groups(plan))):
+        amount = Decimal(value)
+        code = {'pit':'income_tax','čssz':'cssz','cssz':'cssz','vzp':'vzp'}.get(fin_key(name))
+        if i in plan['reserve_rows'] and code:
+            covered = min(amount, liabilities[code])
+            overlap += covered
+            liabilities[code] -= covered
+        elif i in plan['reserve_rows']:
+            continue
+        goals[group] += amount
+    return goals, overlap
+
+
 def fin_plan(raw):
     fin_check(isinstance(raw, dict) and isinstance(raw.get('costs'), list) and len(raw['costs']) <= 80)
     costs = []
@@ -7929,7 +7959,10 @@ def fin_plan(raw):
     fin_check(months.isdigit() and len(months) <= 2 and 1 <= int(months) <= 60)
     reserve_rows = raw.get('reserve_rows', [i for i,(name,_) in enumerate(costs) if name.casefold() in ('čssz','cssz','vzp','pit')])
     fin_check(isinstance(reserve_rows,list) and all(type(i) is int and 0 <= i < len(costs) for i in reserve_rows))
-    return dict(costs=costs, reserve_rows=reserve_rows, months=int(months), floor=str(fin_num(raw.get('floor'))),
+    groups = raw.get('groups')
+    if groups is not None:
+        fin_check(len(groups)==len(costs) and all(g in ('rent','bills','weekly') for g in groups))
+    return dict(costs=costs, reserve_rows=reserve_rows, groups=groups, months=int(months), floor=str(fin_num(raw.get('floor'))),
                 tax=str(fin_num(raw.get('tax'), 100)),
                 rate=str(fin_num(raw.get('rate') or 0, 1000, places=6)))
 
@@ -8159,11 +8192,11 @@ def fin_account_amount(raw):
     return fin_num(value)
 
 
-def fin_allocate(amount, reserve, running, target):
+def fin_allocate(amount, reserve, running, target, *, rent=Decimal(0), weekly=Decimal(0)):
     """Allocate cents sequentially. Every crown belongs to exactly one category."""
     left = amount
     parts = {}
-    for key, goal in (('tax', max(Decimal(0), reserve)), ('bills', running), ('cushion', target)):
+    for key, goal in (('tax', max(Decimal(0), reserve)), ('rent', rent), ('bills', running), ('weekly', weekly), ('cushion', target)):
         funded = min(left, goal)
         parts[key] = dict(goal=goal, funded=funded, short=goal-funded)
         left -= funded
@@ -8209,12 +8242,15 @@ def fin_summary(month):
     tax_rows = fin_tax_rows(tax)
     prior_tax_years = fin_tax_years(today.year)
     prior_total = sum((p['snapshot']['remaining_total'] for p in prior_tax_years), Decimal('0.00'))
-    allocation = fin_allocate(cash, tax['remaining_total']+prior_total, current['running'], current['target'])
     plan = current['plan']
+    goals, overlap = fin_pocket_goals(plan, tax)
+    allocation = fin_allocate(cash, tax['remaining_total']+prior_total-overlap, goals['bills'],
+                              current['target'], rent=goals['rent'], weekly=goals['weekly'])
     items = [(name, Decimal(value), i in plan['reserve_rows'])
              for i, (name, value) in enumerate(plan['costs'])]
     view.update(account=account, cash=cash, allocation=allocation, items=items,
-                as_of=today.isoformat(), current_year=today.year,
+                as_of=today.isoformat(), current_year=today.year, expense_groups=fin_expense_groups(plan),
+                advance_overlap=overlap, weekly_limit=q2(goals['weekly']*12/52),
                 tax_rows=tax_rows, tax_snapshot=tax, prior_tax_years=prior_tax_years, prior_total=prior_total,
                 partial=current['partial'], approximate=current['approximate'])
     return view
@@ -8288,7 +8324,7 @@ def fin_post(month):
         names, amounts = request.form.getlist('name'), request.form.getlist('amount')
         fin_check(len(names) == len(amounts))
         reserved = [int(i) for i in request.form.getlist('reserved')]
-        fin_set('plan', fin_plan(dict(request.form.to_dict(), costs=list(zip(names, amounts)), reserve_rows=reserved)))
+        fin_set('plan', fin_plan(dict(request.form.to_dict(), costs=list(zip(names, amounts)), reserve_rows=reserved, groups=request.form.getlist('group') or None)))
     elif action == 'token':
         token = 'pl_' + secrets.token_urlsafe(32)
         fin_set('token', hashlib.sha256(token.encode()).hexdigest())
@@ -8390,14 +8426,16 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
   </div>
   <div class="cash-body">
    <div class="cash-caption"><h2>Jak rozdzielić saldo</h2><span class="fin-sub">Razem <b id="cash-sum">{{ money(cash) }}</b></span></div>
-   <div class="cash-bar" aria-hidden="true">{% for key in ['tax','bills','cushion','free'] %}<i data-slice="{{ key }}" class="tone-{{ key }}" style="flex:{{ a.remaining if key=='free' else a.parts[key].funded }}"></i>{% endfor %}</div>
+   <div class="cash-bar" aria-hidden="true">{% for key in ['tax','rent','bills','weekly','cushion','free'] %}<i data-slice="{{ key }}" class="tone-{{ key }}" style="flex:{{ a.remaining if key=='free' else a.parts[key].funded }}"></i>{% endfor %}</div>
    <div class="cash-row cash-labels" aria-hidden="true"><span>Przeznaczenie</span><span>Potrzeba</span><span>Z salda</span><span>Brakuje</span></div>
-   {% for key,title in [('tax','Rezerwa podatkowa'),('bills','Bieżące wydatki'),('cushion','Poduszka finansowa'),('free','Wolne środki')] %}
+   {% for key,title in [('tax','Rezerwa podatkowa'),('rent','Najbliższy wynajem'),('bills','Rachunki'),('weekly','Wydatki tygodniowe'),('cushion','Poduszka finansowa'),('free','Wolne środki')] %}
     {% set part=a.parts.get(key) %}
     <div class="cash-row" data-bucket="{{ key }}" {% if part %}data-goal="{{ (part.goal*100)|int }}"{% endif %}>
      <div><strong><i class="tone-{{ key }}"></i>{{ title }}</strong>
       <small>{% if key=='tax' %}PIT, ČSSZ i VZP · {{ current_year }}{% if prior_total %} + poprzednie lata{% endif %}
-        {% elif key=='bills' %}Miesiąc kosztów poza rezerwą
+        {% elif key=='rent' %}Jeden najbliższy czynsz
+        {% elif key=='bills' %}Miesiąc rachunków i zaplanowanych składek
+        {% elif key=='weekly' %}{{ money(weekly_limit) }} na tydzień · poniżej kwota na cały miesiąc
         {% elif key=='cushion' %}<span id="cash-months">{{ (part.funded/monthly)|round(2) if monthly else '—' }}</span> mies. pokrycia · cel {{ plan.months }} mies.{% if plan.floor|float>monthly*plan.months %} lub ustalone minimum{% endif %}
         {% else %}Nadwyżka ponad cele{% endif %}</small>
      </div>
@@ -8460,12 +8498,13 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
     {% if prior.snapshot.warnings %}<details><summary>Uwagi do prognozy {{ prior.year }}</summary>{% for w in prior.snapshot.warnings %}<p class="fin-note">{{ w }}</p>{% endfor %}</details>{% endif %}
    </section>
    {% endfor %}
-   {% if prior_tax_years %}<div class="cash-summary"><span>Łącznie do odłożenia na wszystkie lata <b data-tax-all-years>{{ money(a.parts.tax.goal) }}</b></span></div>{% endif %}
+   {% if prior_tax_years %}<div class="cash-summary"><span>Zobowiązania za wszystkie lata <b data-tax-all-years>{{ money(tax_snapshot.remaining_total+prior_total) }}</b></span></div>{% endif %}
+   {% if advance_overlap %}<p class="fin-note">Z prognozy podatków i składek {{ money(advance_overlap) }} pokrywa kieszeń Rachunki. Tę kwotę odjęto od celu kieszeni Rezerwa podatkowa.</p>{% endif %}
    <div class="cash-details">
     <details><summary>Na co idą bieżące wydatki?</summary>
-     {% for name,n,reserved in items if n>0 %}<div class="fin-pair"><span>{{ name }}{% if reserved %}<small>Opłacane z rezerwy</small>{% endif %}</span><b>{{ money(n) }}</b></div>{% endfor %}
+     {% for name,n,reserved in items if n>0 %}<div class="fin-pair"><span>{{ name }}{% if reserved %}<small>Zaliczane przy podziale rezerwy</small>{% endif %}</span><b>{{ money(n) }}</b></div>{% endfor %}
      <div class="fin-pair"><span>Pełny miesiąc</span><b>{{ money(monthly) }}</b></div>
-     <div class="fin-pair"><strong>Poza rezerwą</strong><b>{{ money(running) }}</b></div>
+     <div class="fin-pair"><strong>Kieszenie na miesiąc</strong><b>{{ money(a.parts.rent.goal+a.parts.bills.goal+a.parts.weekly.goal) }}</b></div>
      <p>Poduszka zabezpiecza kolejne {{ plan.months }} mies. pełnych kosztów, co najmniej {{ money(plan.floor|float) }}. Nadwyżka po uzupełnieniu poduszki pozostaje do dyspozycji.</p>
      <button type="button" class="fin-link" data-show="budget">Edytuj koszty i cel →</button>
     </details>
@@ -8548,12 +8587,12 @@ EMBEDDED_TEMPLATES["finance.html"] = r"""
  <details id="budget" class="fin-card">
   <summary>Plan i koszty miesięczne</summary>
   <form method="post" id="fin-plan">{{ csrf('plan') }}
-   <p>Wpisz stałe miesięczne wydatki. Uwzględnij zaliczki na składki oraz wydatki niezbędne przy braku dochodów. Pomiń zakupy i resety z Ledgera. Zmiana planu przelicza podział ostatniego salda oraz historię wpływów.</p>
+   <p>Wpisz stałe miesięczne wydatki. Przypisz wydatki do kieszeni. Wszystkie pozycje liczą się do celu poduszki. Pomiń zakupy i resety z Ledgera. Zmiana planu przelicza podział ostatniego salda oraz historię wpływów.</p>
    <div class="fin-editor">
     <div><h3>Stałe koszty w CZK</h3>
-     <p class="fin-sub">Zaznacz pozycje opłacane z rezerwy (np. ČSSZ i VZP). Wliczamy je do celu poduszki, a pozostałe wydatki tworzą budżet na najbliższy miesiąc.</p>
+     <p class="fin-sub">Zaznaczone składki ČSSZ i VZP są w rachunkach. Ich część już uwzględnioną w rocznej prognozie odejmujemy od kieszeni podatkowej.</p>
      <div id="fin-costs">
-      {% for name,n in plan.costs %}<div class="fin-cost"><input type="checkbox" name="reserved" aria-label="Z rezerwy" value="{{ loop.index0 }}" {% if loop.index0 in plan.reserve_rows %}checked{% endif %}><input name="name" aria-label="Nazwa kosztu" required maxlength="70" value="{{ name }}"><input type="number" step="0.01" name="amount" min="0" max="1000000000" aria-label="Kwota w CZK" required value="{{ n }}"><button class="btn btn-small btn-light" type="button" aria-label="Usuń koszt">×</button></div>{% endfor %}
+      {% for name,n in plan.costs %}{% set cost_index=loop.index0 %}<div class="fin-cost"><input type="checkbox" name="reserved" aria-label="Z rezerwy" value="{{ loop.index0 }}" {% if loop.index0 in plan.reserve_rows %}checked{% endif %}><input name="name" aria-label="Nazwa kosztu" required maxlength="70" value="{{ name }}"><input type="number" step="0.01" name="amount" min="0" max="1000000000" aria-label="Kwota w CZK" required value="{{ n }}"><select name="group" aria-label="Kieszeń">{% for key,title in [('rent','Wynajem'),('bills','Rachunki'),('weekly','Tygodniowe')] %}<option value="{{ key }}" {% if expense_groups[cost_index] == key %}selected{% endif %}>{{ title }}</option>{% endfor %}</select><button class="btn btn-small btn-light" type="button" aria-label="Usuń koszt">×</button></div>{% endfor %}
      </div>
      <button type="button" id="fin-add" class="fin-link">+ Dodaj koszt</button>
     </div>
@@ -8684,11 +8723,10 @@ function preview(){
   const monthly=[...plan.querySelectorAll('[name=amount]')].reduce((s,x)=>s+Number(x.value),0);
   const target=Math.max(monthly*Number(plan.elements.months.value),Number(plan.elements.floor.value));
   const czk=n=>n.toLocaleString('pl-PL',{maximumFractionDigits:2})+' CZK';
-  const current=[...plan.querySelectorAll('.fin-cost')].reduce((s,row)=>s+(row.querySelector('[name=reserved]').checked?0:Number(row.querySelector('[name=amount]').value)),0);
-  el('fin-preview').textContent='Pełny miesiąc '+czk(monthly)+' · poza rezerwą '+czk(current)+' · cel poduszki '+czk(target);
+  el('fin-preview').textContent='Pełny miesiąc '+czk(monthly)+' · cel poduszki '+czk(target);
 }
 el('fin-add').onclick=()=>{
-  el('fin-costs').insertAdjacentHTML('beforeend','<div class="fin-cost"><input name="name" aria-label="Nazwa kosztu" required maxlength="70" placeholder="Nazwa kosztu"><input type="number" name="amount" step="0.01" min="0" max="1000000000" aria-label="Kwota w CZK" required placeholder="CZK"><button class="btn btn-small btn-light" type="button" aria-label="Usuń koszt">×</button></div>');
+  el('fin-costs').insertAdjacentHTML('beforeend','<div class="fin-cost"><input name="name" aria-label="Nazwa kosztu" required maxlength="70" placeholder="Nazwa kosztu"><input type="number" name="amount" step="0.01" min="0" max="1000000000" aria-label="Kwota w CZK" required placeholder="CZK"><select name="group" aria-label="Kieszeń"><option value="bills">Rachunki</option><option value="rent">Wynajem</option><option value="weekly">Tygodniowe</option></select><button class="btn btn-small btn-light" type="button" aria-label="Usuń koszt">×</button></div>');
   const cost=el('fin-costs').lastElementChild;
   cost.insertAdjacentHTML('afterbegin','<input type="checkbox" name="reserved" aria-label="Z rezerwy">');
   cost.querySelector('[name=name]').focus();
@@ -8736,7 +8774,7 @@ EMBEDDED_CSS += r"""
 .fin-good{color:#087254}.fin .fin-warn{color:#985800}.fin-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#a2aab5;margin-right:8px}.fin-dot.on{background:#138264}
 .fin-editor{display:grid;grid-template-columns:1fr 1fr;gap:30px;margin:18px 0}.fin-cost{display:grid;grid-template-columns:1.5fr 1fr auto;gap:8px;margin:6px 0}
 .fin input{font:inherit;border:1px solid #c8d0d9;background:#fff;border-radius:8px;padding:9px;min-width:0;width:100%;color:inherit}
-.fin .fin-cost{grid-template-columns:20px 1.5fr 1fr auto;align-items:center}.fin .fin-cost input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:var(--primary)}
+.fin .fin-cost{grid-template-columns:20px minmax(0,1.5fr) minmax(0,1fr) minmax(0,1fr) auto;align-items:center}.fin .fin-cost select,.fin .fin-cost input{min-width:0}.fin .fin-cost select{width:100%}.fin .fin-cost input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:var(--primary)}
 .fin-totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:16px;margin:22px 0 12px;color:var(--dim);font-size:13px}
 .fin-totals b{display:block;font-size:18px;color:var(--ink);letter-spacing:-.4px;overflow-wrap:anywhere}
 .fin table{min-width:620px;width:100%}.fin td,.fin th{text-align:right;padding:13px 10px;white-space:nowrap;font-size:13px}.fin td:first-child,.fin th:first-child{text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:140px}
@@ -8763,7 +8801,7 @@ EMBEDDED_CSS += r"""
 .cash-body{padding:20px 28px}
 .cash-caption,.cash-summary{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 .cash-bar{display:flex;height:12px;border-radius:20px;overflow:hidden;margin:12px 0 15px;background:#edf0f3}
-.tone-tax{background:#963451}.tone-bills{background:#d39231}.tone-cushion{background:#416c9d}.tone-free{background:#118069}
+.tone-rent{background:#ac5b34}.tone-weekly{background:#5c847e}.tone-tax{background:#963451}.tone-bills{background:#d39231}.tone-cushion{background:#416c9d}.tone-free{background:#118069}
 .cash-row{display:grid;grid-template-columns:1.5fr 1fr 1fr 1fr;gap:10px;align-items:center;text-align:right;padding:13px 0;border-bottom:1px solid #e7ebef;overflow-wrap:anywhere}
 .cash-row>:first-child{text-align:left}.cash-row strong{display:flex;align-items:center;gap:9px}
 .cash-row i{width:10px;height:10px;border-radius:50%;flex:none}
@@ -9050,7 +9088,7 @@ def run_finance_tests():
     for n, expected in [(0,(0,0,0,0)),(2,(2,0,0,0)),(6,(4,2,0,0)),(10,(4,3,3,0)),
                         (15,(4,3,8,0)),(19,(4,3,8,4))]:
         outcome = fin_allocate(Decimal(n), Decimal(4), Decimal(3), Decimal(8))
-        assert tuple(p['funded'] for p in outcome['parts'].values())+(outcome['remaining'],)==expected
+        assert tuple(outcome['parts'][key]['funded'] for key in ('tax','bills','cushion'))+(outcome['remaining'],)==expected
         assert outcome['shortage']==max(0,15-n)
     assert fin_allocate(Decimal('3.57'),Decimal(-1),Decimal(1),Decimal(2))['remaining']==Decimal('0.57')
     assert fin_account_amount('10 100,02')==Decimal('10100.02')
@@ -9061,7 +9099,7 @@ def run_finance_tests():
             expected = compute_tax_snapshot(year, persist_settings=False)
             for month in (f'{year}-01',f'{year}-12',f'{year-1}-12'):
                 f = fin_summary(month)
-                assert f['allocation']['parts']['tax']['goal']==expected['remaining_total']+f['prior_total']
+                assert f['allocation']['parts']['tax']['goal']==expected['remaining_total']+f['prior_total']-f['advance_overlap']
                 assert {r['key']:r['remaining'] for r in f['tax_rows']}==expected['remaining']
                 assert f['tax_rows'][0]['paid']==expected['income_tax_paid_total']
         assert client.post('/finanse',data={'action':'token'}).status_code==400
